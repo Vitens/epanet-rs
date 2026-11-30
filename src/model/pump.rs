@@ -140,3 +140,37 @@ impl UnitConversion for Pump {
         self.power *= options.unit_system.per_horsepower();
     }
 }
+
+#[cfg(test)]
+mod barrier_tests {
+    use super::*;
+
+    fn pump() -> Pump {
+        Pump {
+            speed: 1.0,
+            head_curve_id: None,
+            power: 0.0,
+            head_curve: None,
+        }
+    }
+
+    #[test]
+    fn barrier_active_only_for_reversed_flow_of_running_pump() {
+        assert!(pump().barrier_active(-1.0, LinkStatus::Open, 1.0));
+        assert!(!pump().barrier_active(0.0, LinkStatus::Open, 1.0));
+        assert!(!pump().barrier_active(1.0, LinkStatus::Open, 1.0));
+    }
+
+    #[test]
+    fn barrier_inactive_for_closed_pumps() {
+        for status in [
+            LinkStatus::Closed,
+            LinkStatus::Xhead,
+            LinkStatus::TempClosed,
+        ] {
+            assert!(!pump().barrier_active(-1.0, status, 1.0));
+        }
+        // zero speed acts as a closed pump
+        assert!(!pump().barrier_active(-1.0, LinkStatus::Open, 0.0));
+    }
+}

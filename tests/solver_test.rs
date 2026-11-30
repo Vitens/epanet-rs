@@ -205,6 +205,13 @@ fn test_zero_flow_pump_shutoff_head_all_timesteps() {
     assert_outlet_head_all_periods("tests/pump-zero-flow.inp", 5.0 + 40.0 / 3.0);
 }
 
+/// Same as above for a custom (multi-point) pump curve, whose shutoff head is extrapolated to zero flow.
+#[test]
+fn test_zero_flow_custom_curve_pump_shutoff_head_all_timesteps() {
+    // custom curve (5, 12), (10, 10), (15, 6) extrapolates to 14 m at zero flow, on top of 5 m
+    assert_outlet_head_all_periods("tests/pump-zero-flow-custom.inp", 5.0 + 14.0);
+}
+
 fn assert_outlet_head_all_periods(file: &str, expected_head: f64) {
     let mut simulation = Simulation::from_file(file).expect("Failed to create simulation");
     let result = simulation
@@ -212,7 +219,11 @@ fn assert_outlet_head_all_periods(file: &str, expected_head: f64) {
         .expect("Failed to solve hydraulics");
     let outlet = *simulation.network.node_map.get("Outlet").unwrap();
 
-    assert_eq!(result.heads.len(), 3);
+    let options = &simulation.network.options;
+    assert_eq!(
+        result.heads.len(),
+        options.time_options.duration / options.time_options.hydraulic_timestep + 1
+    );
     for (step, heads) in result.heads.iter().enumerate() {
         assert!(
             (heads[outlet] - expected_head).abs() < 0.01,

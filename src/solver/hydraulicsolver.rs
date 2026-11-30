@@ -23,6 +23,9 @@ use crate::model::node::NodeType;
 use crate::model::options::{DemandModel, SimulationOptions};
 use crate::model::valve::ValveType;
 
+/// Upper limit (ft) of the head error tolerance for engaged reverse-flow barriers
+const MAX_BARRIER_HEAD_TOLERANCE: Ft = 1.0;
+
 /// Flow balance structure containing the total demand, total supply and error
 pub struct FlowBalance {
     pub total_demand: Cfs,
@@ -41,6 +44,8 @@ pub struct IterationStatistics {
     pub max_barrier_head_error: Ft,
     /// whether any engaged barrier has a head error above its tolerance
     pub barrier_unconverged: bool,
+    /// link index and head error (ft) of the engaged barrier that exceeds its tolerance the most
+    pub worst_unconverged_barrier: Option<(usize, Ft)>,
     pub status_changed: bool,
 }
 
@@ -145,6 +150,9 @@ impl HydraulicSolver {
         let mut grounded_nodes = vec![false; network.nodes.len()];
         // scratch buffer for the summed link conductance per node (barrier convergence check)
         let mut node_conductances = vec![0.0; network.nodes.len()];
+
+        // engaged barrier (link index, head error) that blocked convergence in the last iteration
+        let mut blocking_barrier: Option<(usize, Ft)> = None;
 
         // Adaptive under-relaxation: full Newton steps while residuals fall,
         // damp when the relative change starts increasing (limit cycles).
@@ -255,6 +263,8 @@ impl HydraulicSolver {
             }
             // update the previous relative change
             prev_rel_change = rel_change;
+            // remember which barrier (if any) blocks convergence, for diagnostics on failure
+            blocking_barrier = stats.worst_unconverged_barrier;
 
             debug!(
                 ">> Iteration {}: Relative change: {:.6}, Status changed: {}, damping factor: {:.3}",
@@ -306,6 +316,12 @@ impl HydraulicSolver {
                 return Ok(state);
             }
         }
+        if let Some((i, head_error)) = blocking_barrier {
+            warn!(
+                "Convergence blocked by the reverse-flow barrier of link {}: head error {:.6} ft",
+                network.links[i].id, head_error
+            );
+        }
         Err(SolverError::MaxIterations {
             max_trials: network.options.max_trials,
         })
@@ -346,12 +362,8 @@ impl HydraulicSolver {
     ) -> IterationStatistics {
         let mut stats = IterationStatistics::default();
 
-        // summed link conductance per node, used to estimate the round-off floor of barrier head errors
-        node_conductances.fill(0.0);
-        for (i, link) in network.links.iter().enumerate() {
-            node_conductances[link.start_node] += coefficients.g_inv[i];
-            node_conductances[link.end_node] += coefficients.g_inv[i];
-        }
+        // summed link conductance per node, only computed once a barrier is engaged
+        let mut conductances_ready = false;
 
         for (i, link) in network.links.iter().enumerate() {
             // skip if the start/end node is disabled
@@ -365,8 +377,9 @@ impl HydraulicSolver {
             let g_inv = coefficients.g_inv[i];
             let y = coefficients.y[i];
 
-            // calculate the (possibly under-relaxed) flow change
-            let dq = damping_factor * (y - g_inv * dh);
+            // full Newton flow change and the (possibly under-relaxed) flow change
+            let newton_dq = y - g_inv * dh;
+            let dq = damping_factor * newton_dq;
 
             // head error of a link whose reverse-flow barrier (CV pipe, pump) was engaged at the
             // linearisation flow: |hloss(q_old) - dh_new| = |dq_newton| / g_inv
@@ -375,18 +388,33 @@ impl HydraulicSolver {
                 state.statuses[i],
                 state.settings[i],
             ) {
-                let head_error = (y - g_inv * dh).abs() / g_inv;
+                if !conductances_ready {
+                    Self::fill_node_conductances(network, coefficients, node_conductances);
+                    conductances_ready = true;
+                }
+                let head_error = newton_dq.abs() / g_inv;
                 stats.max_barrier_head_error = stats.max_barrier_head_error.max(head_error);
-                if head_error
-                    > Self::barrier_head_tolerance(
-                        g_inv,
-                        node_conductances[link.start_node].max(node_conductances[link.end_node]),
-                        state.heads[link.start_node]
-                            .abs()
-                            .max(state.heads[link.end_node].abs()),
-                    )
-                {
+                let tolerance = Self::barrier_head_tolerance(
+                    g_inv,
+                    node_conductances[link.start_node].max(node_conductances[link.end_node]),
+                    state.heads[link.start_node]
+                        .abs()
+                        .max(state.heads[link.end_node].abs()),
+                );
+                if head_error > tolerance {
                     stats.barrier_unconverged = true;
+                    if stats
+                        .worst_unconverged_barrier
+                        .is_none_or(|(_, worst)| head_error > worst)
+                    {
+                        stats.worst_unconverged_barrier = Some((i, head_error));
+                    }
+                } else if head_error > H_TOL {
+                    // accepted only because of the relaxed round-off tolerance
+                    debug!(
+                        ">>>> Barrier of link {} accepted: head error {:.6} ft within relaxed tolerance {:.6} ft",
+                        link.id, head_error, tolerance
+                    );
                 }
             }
 
@@ -430,6 +458,20 @@ impl HydraulicSolver {
         stats
     }
 
+    /// Summed link conductance (`g_inv`) per node, used to estimate the round-off floor of
+    /// barrier head errors
+    fn fill_node_conductances(
+        network: &Network,
+        coefficients: &ResistanceCoefficients,
+        node_conductances: &mut [f64],
+    ) {
+        node_conductances.fill(0.0);
+        for (i, link) in network.links.iter().enumerate() {
+            node_conductances[link.start_node] += coefficients.g_inv[i];
+            node_conductances[link.end_node] += coefficients.g_inv[i];
+        }
+    }
+
     /// Head error tolerance (ft) for a link with an engaged reverse-flow barrier.
     ///
     /// Flows through the links adjacent to the barrier are computed as `g * (h1 - h2)` from
@@ -438,11 +480,16 @@ impl HydraulicSolver {
     /// `eps * |h| * g_node / g_inv`; this can reach tenths of a foot when a barrier isolates
     /// a zone of short, large-diameter pipes. Demanding more than this floor (with a safety
     /// factor) stalls convergence on noise, so `H_TOL` only applies above it.
+    ///
+    /// The relaxation is capped at `MAX_BARRIER_HEAD_TOLERANCE`: nodes next to (near) zero-flow
+    /// pipes have a huge conductance (`1 / RQ_TOL`), which would otherwise inflate the floor until
+    /// the check no longer detects anything.
     #[inline]
     fn barrier_head_tolerance(g_inv: f64, node_conductance: f64, head_abs: Ft) -> Ft {
         const ROUNDOFF_SAFETY_FACTOR: f64 = 10.0;
         let roundoff_floor = f64::EPSILON * head_abs * node_conductance / g_inv;
-        H_TOL.max(ROUNDOFF_SAFETY_FACTOR * roundoff_floor)
+        let tolerance = H_TOL.max(ROUNDOFF_SAFETY_FACTOR * roundoff_floor);
+        tolerance.min(MAX_BARRIER_HEAD_TOLERANCE.max(H_TOL))
     }
 
     /// Update emitter flows and update iteration statistics
@@ -613,5 +660,31 @@ impl HydraulicSolver {
             total_supply: sum_supply,
             error,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn barrier_tolerance_is_h_tol_without_roundoff_noise() {
+        // low conductance neighbours: the round-off floor is far below H_TOL
+        let tol = HydraulicSolver::barrier_head_tolerance(1e-8, 1.0, 100.0);
+        assert_eq!(tol, H_TOL);
+    }
+
+    #[test]
+    fn barrier_tolerance_relaxes_with_roundoff_floor() {
+        // floor = eps * 100 * 1e3 / 1e-8 ~ 2.2e-3, times safety factor 10 ~ 2.2e-2
+        let tol = HydraulicSolver::barrier_head_tolerance(1e-8, 1e3, 100.0);
+        assert!(tol > H_TOL && tol < MAX_BARRIER_HEAD_TOLERANCE, "{tol}");
+    }
+
+    #[test]
+    fn barrier_tolerance_is_capped_next_to_idle_pipes() {
+        // nodes next to (near) zero-flow pipes have a conductance of 1 / RQ_TOL
+        let tol = HydraulicSolver::barrier_head_tolerance(1e-8, 1e7, 100.0);
+        assert_eq!(tol, MAX_BARRIER_HEAD_TOLERANCE);
     }
 }

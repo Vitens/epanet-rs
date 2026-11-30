@@ -248,16 +248,18 @@ impl HeadCurve {
         let (h0, r) = self.coefficients(q_adjusted);
 
         let mut hgrad = -r * speed;
-        let mut hloss = -h0 * speed.powi(2) + hgrad * q;
+        let h0_adjusted = -h0 * speed.powi(2);
+        let mut hloss = h0_adjusted + hgrad * q;
 
         // use linear curve if gradient is too large or too small
         if hgrad > BIG_VALUE {
             hgrad = BIG_VALUE;
             hloss = -hgrad * q;
         }
+        // (keeps the shutoff head, consistent with `shutoff_head_loss` and the other curve types)
         if hgrad < RQ_TOL {
             hgrad = RQ_TOL;
-            hloss = -hgrad * q;
+            hloss = h0_adjusted + hgrad * q;
         }
 
         // return the gradient and head loss
@@ -311,5 +313,63 @@ impl HeadCurve {
 
             (hgrad, hloss)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head_curve(x: Vec<f64>, y: Vec<f64>) -> HeadCurve {
+        let curve = Curve {
+            id: "C".into(),
+            x,
+            y,
+        };
+        HeadCurve::new(&curve, &FlowUnits::CFS, &UnitSystem::US).unwrap()
+    }
+
+    #[test]
+    fn shutoff_head_loss_single_point_curve() {
+        // single point curve: shutoff head is 4/3 of the design head
+        let curve = head_curve(vec![10.0], vec![9.0]);
+        assert!((curve.shutoff_head_loss(1.0) + 12.0).abs() < 1e-12);
+        // scales with the square of the speed
+        assert!((curve.shutoff_head_loss(0.5) + 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn shutoff_head_loss_custom_curve() {
+        // custom curve: extrapolated to zero flow (h = 22 at q = 0)
+        let curve = head_curve(vec![5.0, 10.0, 15.0], vec![18.0, 14.0, 6.0]);
+        assert_eq!(curve.curve_type, HeadCurveType::Custom);
+        let hloss0 = curve.shutoff_head_loss(1.0);
+        assert!((hloss0 + 22.0).abs() < 1e-12, "{hloss0}");
+        assert!((curve.shutoff_head_loss(2.0) + 88.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn shutoff_head_loss_matches_curve_coefficients_at_zero_flow() {
+        for curve in [
+            head_curve(vec![10.0], vec![9.0]),
+            head_curve(vec![0.0, 10.0, 20.0], vec![30.0, 20.0, 5.0]),
+            head_curve(vec![5.0, 10.0, 15.0], vec![18.0, 14.0, 6.0]),
+        ] {
+            let (_, hloss) = curve.curve_coefficients(0.0, 1.0);
+            assert!(
+                (hloss - curve.shutoff_head_loss(1.0)).abs() < 1e-9,
+                "{:?}",
+                curve.curve_type
+            );
+        }
+    }
+
+    #[test]
+    fn flat_custom_curve_keeps_shutoff_head() {
+        // a (nearly) flat curve hits the small gradient fallback, which must keep the head
+        let curve = head_curve(vec![5.0, 10.0, 15.0], vec![20.0, 20.0 - 1e-9, 20.0 - 2e-9]);
+        let (hgrad, hloss) = curve.curve_coefficients(0.0, 1.0);
+        assert_eq!(hgrad, RQ_TOL);
+        assert!((hloss + 20.0).abs() < 1e-6, "{hloss}");
     }
 }

@@ -254,3 +254,35 @@ impl UnitConversion for Pipe {
         }
     }
 }
+
+#[cfg(test)]
+mod barrier_tests {
+    use super::*;
+
+    fn pipe(check_valve: bool) -> Pipe {
+        Pipe {
+            diameter: 1.0,
+            length: 100.0,
+            roughness: 130.0,
+            minor_loss: 0.0,
+            check_valve,
+            headloss_formula: HeadlossFormula::HazenWilliams,
+        }
+    }
+
+    #[test]
+    fn cv_barrier_active_only_for_reversed_flow() {
+        let cv = pipe(true);
+        assert!(cv.cv_barrier_active(-1.0, LinkStatus::Open));
+        // flows within the Q_ZERO offset are not yet reversed
+        assert!(!cv.cv_barrier_active(-Q_ZERO / 2.0, LinkStatus::Open));
+        assert!(!cv.cv_barrier_active(1.0, LinkStatus::Open));
+    }
+
+    #[test]
+    fn cv_barrier_inactive_for_closed_or_plain_pipes() {
+        assert!(!pipe(false).cv_barrier_active(-1.0, LinkStatus::Open));
+        assert!(!pipe(true).cv_barrier_active(-1.0, LinkStatus::Closed));
+        assert!(!pipe(true).cv_barrier_active(-1.0, LinkStatus::TempClosed));
+    }
+}
