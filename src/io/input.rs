@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use hashbrown::HashSet;
 
+use crate::constants::VISCOSITY;
 use crate::error::*;
 use crate::model::control::{Control, ControlCondition};
 use crate::model::curve::{Curve, HeadCurve, ValveCurve};
@@ -566,6 +567,7 @@ impl Network {
                 minor_loss,
                 check_valve,
                 headloss_formula,
+                viscosity: VISCOSITY,
             }),
             initial_status: status,
             vertices: None,
@@ -866,6 +868,16 @@ impl Network {
                     )));
                 }
                 // Otherwise it's likely "Pressure Exponent" or similar - ignore
+            }
+            "VISCOSITY" => {
+                let viscosity = value.parse_field::<f64>("viscosity")?;
+                if viscosity <= 0.0 {
+                    return Err(InputError::new(format!(
+                        "Invalid viscosity: {} (must be greater than 0)",
+                        value
+                    )));
+                }
+                self.options.viscosity = viscosity;
             }
             "TRIALS" => {
                 self.options.max_trials = value.parse_field::<usize>("trials")?;
@@ -1471,6 +1483,7 @@ mod tests {
                         check_valve: false,
                         headloss_formula: HeadlossFormula::HazenWilliams,
                         minor_loss: 0.0,
+                        viscosity: VISCOSITY,
                     }),
                     start_node: 0,
                     end_node: 1,
@@ -2131,6 +2144,7 @@ mod tests {
                     check_valve: false,
                     headloss_formula: HeadlossFormula::HazenWilliams,
                     minor_loss: 0.0,
+                    viscosity: VISCOSITY,
                 }),
                 start_node: 0,
                 end_node: 1,

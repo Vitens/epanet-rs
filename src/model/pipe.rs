@@ -26,6 +26,13 @@ pub struct Pipe {
     pub check_valve: bool,
     /// Headloss formula to use for the pipe
     pub headloss_formula: HeadlossFormula,
+    /// Kinematic viscosity of the fluid in ft²/s (used by Darcy-Weisbach)
+    #[serde(default = "default_viscosity")]
+    pub viscosity: f64,
+}
+
+fn default_viscosity() -> f64 {
+    VISCOSITY
 }
 
 const H_EXPONENT: f64 = 1.852; // Hazen-Williams exponent
@@ -150,7 +157,7 @@ impl Pipe {
         let q_abs = q.abs();
         let ml = self.minor_loss;
         let e = (self.roughness / 1000.0) / self.diameter; // relative roughness (use mf to ft)
-        let s = VISCOSITY * self.diameter; // kinematic viscosity * diameter
+        let s = self.viscosity * self.diameter; // kinematic viscosity * diameter
         // Laminar flow (Re <= 2000)
         // use Hagen-Poiseuille formula
         if q_abs <= A2 * s {
@@ -226,6 +233,9 @@ impl UnitConversion for Pipe {
         if self.headloss_formula == HeadlossFormula::DarcyWeisbach {
             self.roughness /= options.unit_system.per_feet();
         }
+
+        // kinematic viscosity (ft²/s) from the Viscosity option
+        self.viscosity = options.kinematic_viscosity();
     }
 
     fn convert_from_standard(&mut self, options: &SimulationOptions) {
