@@ -607,6 +607,7 @@ impl Network {
             minor_loss: data.minor_loss,
             check_valve: data.check_valve,
             headloss_formula: self.options.headloss_formula,
+            viscosity: crate::constants::VISCOSITY,
         };
 
         let mut link = Link {
