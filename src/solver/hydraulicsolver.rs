@@ -84,6 +84,14 @@ pub(crate) struct SolveScratch {
     linear: LinearScratch,
 }
 
+/// Independent DDA reports start with identical flows and settings. For
+/// pipes and throttle valves this gives the same first Jacobian, even when
+/// reservoir heads or demands change. Subsequent iterations are independent.
+pub(crate) struct SharedStart {
+    coefficients: ResistanceCoefficients,
+    factor: Vec<f64>,
+}
+
 impl HydraulicSolver {
     pub fn new(network: &Network) -> Result<Self, SolverError> {
         // build the sparsity pattern and the global unknown-numbering map
@@ -123,7 +131,7 @@ impl HydraulicSolver {
         self.check_versions(network, state)?;
         let plan = SolvePlan::new(self, network);
         let mut state = state.clone();
-        self.solve_step(network, &mut state, &plan, &mut self.scratch())?;
+        self.solve_step(network, &mut state, &plan, &mut self.scratch(), None)?;
         Ok(state)
     }
 
@@ -152,6 +160,69 @@ impl HydraulicSolver {
         }
     }
 
+    pub(crate) fn shared_start(
+        &self,
+        network: &Network,
+        initial: &mut SolverState,
+        plan: &SolvePlan,
+    ) -> Option<SharedStart> {
+        if network.options.demand_model != DemandModel::DDA
+            || !plan.emitters.is_empty()
+            || plan.endpoints.iter().any(|link| !link.passive)
+        {
+            return None;
+        }
+        let mut scratch = self.scratch();
+        self.assemble_prepared(
+            network,
+            initial,
+            plan,
+            &mut scratch.values,
+            &mut scratch.rhs,
+            &mut scratch.link_coefficients,
+            &scratch.excess_flows,
+        );
+        // Fall back to the ordinary iteration for singular matrices. It
+        // handles pinning and valve status changes for each report.
+        let factor = self
+            .symbolic_llt
+            .factor(&scratch.values, &scratch.rhs, scratch.linear)?;
+        Some(SharedStart {
+            coefficients: scratch.link_coefficients,
+            factor,
+        })
+    }
+
+    fn solve_shared_start(
+        &self,
+        start: &SharedStart,
+        plan: &SolvePlan,
+        state: &SolverState,
+        rhs: &mut [f64],
+        linear: &mut LinearScratch,
+    ) {
+        // Reassemble only the right-hand side, in the same order as
+        // link_contributions, including connections to patterned reservoirs.
+        let coeff = &start.coefficients;
+        rhs.fill(0.0);
+        for (i, link) in plan.endpoints.iter().enumerate() {
+            if link.disabled {
+                continue;
+            }
+            link.add_rhs(
+                rhs,
+                &self.node_to_unknown,
+                &state.heads,
+                state.flows[i] - coeff.y[i],
+                coeff.g_inv[i],
+            );
+        }
+        for (entry, &i) in rhs.iter_mut().zip(&plan.unknowns) {
+            *entry -= state.demands[i];
+        }
+        self.symbolic_llt.solve_factored(&start.factor, rhs, linear);
+    }
+
     /// The caller checks versions before preparing a run. Within a run the
     /// network is immutable, even when controls change the working state.
     pub(crate) fn solve_step(
@@ -160,6 +231,7 @@ impl HydraulicSolver {
         state: &mut SolverState,
         plan: &SolvePlan,
         scratch: &mut SolveScratch,
+        shared_start: Option<&SharedStart>,
     ) -> Result<(), SolverError> {
         let SolveScratch {
             values,
@@ -178,54 +250,59 @@ impl HydraulicSolver {
         let mut prev_rel_change = f64::INFINITY;
 
         'gga: for iteration in 1..=network.options.max_trials {
-            values.fill(0.0);
-            rhs.fill(0.0);
+            let coefficients = if let Some(start) = shared_start.filter(|_| iteration == 1) {
+                self.solve_shared_start(start, plan, state, rhs, linear);
+                &start.coefficients
+            } else {
+                values.fill(0.0);
+                rhs.fill(0.0);
 
-            if network.contains_pressure_control_valve {
-                self.calculate_excess_flows(network, state, excess_flows);
-            }
+                if network.contains_pressure_control_valve {
+                    self.calculate_excess_flows(network, state, excess_flows);
+                }
 
-            self.assemble_prepared(
-                network,
-                state,
-                plan,
-                values,
-                rhs,
-                link_coefficients,
-                excess_flows,
-            );
-            if has_grounded_nodes {
-                self.grounded_node_contributions(values, grounded_nodes);
-            }
+                self.assemble_prepared(
+                    network,
+                    state,
+                    plan,
+                    values,
+                    rhs,
+                    link_coefficients,
+                    excess_flows,
+                );
+                if has_grounded_nodes {
+                    self.grounded_node_contributions(values, grounded_nodes);
+                }
 
-            match self.symbolic_llt.solve(values, rhs, linear) {
-                Ok(()) => {}
-                Err(LltError::Numeric(NonPositivePivot { index })) => {
-                    let node = plan.unknowns[self.perm_fwd[index - 1]];
-                    if self.fix_bad_valve(network, node, &mut state.statuses) {
+                match self.symbolic_llt.solve(values, rhs, linear) {
+                    Ok(()) => {}
+                    Err(LltError::Numeric(NonPositivePivot { index })) => {
+                        let node = plan.unknowns[self.perm_fwd[index - 1]];
+                        if self.fix_bad_valve(network, node, &mut state.statuses) {
+                            continue 'gga;
+                        }
+                        if grounded_nodes[node] {
+                            let err = SolverError::SingularMatrix {
+                                node_id: network.nodes[node].id.clone(),
+                            };
+                            error!("{}", err);
+                            return Err(err);
+                        }
+                        warn!(
+                            "Grounding node '{}' with virtual reservoir (elevation 0) to fix singular matrix",
+                            network.nodes[node].id
+                        );
+                        grounded_nodes[node] = true;
+                        has_grounded_nodes = true;
                         continue 'gga;
                     }
-                    if grounded_nodes[node] {
-                        let err = SolverError::SingularMatrix {
-                            node_id: network.nodes[node].id.clone(),
-                        };
-                        error!("{}", err);
-                        return Err(err);
+                    Err(e) => {
+                        return Err(SolverError::Factorization(e.to_string()));
                     }
-                    warn!(
-                        "Grounding node '{}' with virtual reservoir (elevation 0) to fix singular matrix",
-                        network.nodes[node].id
-                    );
-                    grounded_nodes[node] = true;
-                    has_grounded_nodes = true;
-                    continue 'gga;
-                }
-                Err(e) => {
-                    return Err(SolverError::Factorization(e.to_string()));
-                }
-            };
+                };
 
-            let coefficients = &*link_coefficients;
+                &*link_coefficients
+            };
 
             for (&node, &head) in plan.unknowns.iter().zip(rhs.iter()) {
                 state.heads[node] = head;

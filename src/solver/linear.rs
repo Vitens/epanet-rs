@@ -86,6 +86,47 @@ impl LinearSolver {
         }
     }
 
+    /// Reuse a numeric factor for independent right-hand sides. Only a
+    /// simplicial factor uses our reciprocal-diagonal storage convention.
+    pub(super) fn factor(
+        &self,
+        values: &[f64],
+        rhs: &[f64],
+        mut scratch: LinearScratch,
+    ) -> Option<Vec<f64>> {
+        let Plan::Simplicial(plan) = &self.plan else {
+            return None;
+        };
+        plan.factorize_and_forward_solve(values, rhs, self.permutation(), &mut scratch)
+            .ok()?;
+        Some(scratch.factor)
+    }
+
+    pub(super) fn solve_factored(
+        &self,
+        factor: &[f64],
+        rhs: &mut [f64],
+        scratch: &mut LinearScratch,
+    ) {
+        let Plan::Simplicial(plan) = &self.plan else {
+            unreachable!()
+        };
+        let perm = self.permutation();
+        let x = &mut scratch.x;
+        let mut start = 0;
+        for (k, row) in plan.rows.iter().enumerate() {
+            let inv = factor[plan.columns[k] as usize];
+            x[k] = Self::forward_row(
+                &plan.forward[start..row.end_steps as usize],
+                factor,
+                x,
+                rhs[perm[k]],
+            ) * inv;
+            start = row.end_steps as usize;
+        }
+        plan.backward_solve(factor, rhs, perm, x);
+    }
+
     #[inline]
     fn forward_row(entries: &[(u32, u32)], factor: &[f64], x: &[f64], mut y: f64) -> f64 {
         for &(j, p) in entries {

@@ -213,7 +213,7 @@ impl Simulation {
             if network.options.demand_model == DemandModel::PDA {
                 next.demand_flows.copy_from_slice(&state.demand_flows);
             }
-            solver.solve_step(network, &mut next, &plan, &mut scratch)?;
+            solver.solve_step(network, &mut next, &plan, &mut scratch, None)?;
             std::mem::swap(state, &mut next);
             self.solved = true;
             if t % times.report_timestep == 0 {
@@ -251,7 +251,7 @@ impl Simulation {
     ) -> Result<(), SolverError> {
         patterns.apply(state, network, 0);
         let mut initial = state.clone();
-        solver.solve_step(network, &mut initial, plan, &mut solver.scratch())?;
+        solver.solve_step(network, &mut initial, plan, &mut solver.scratch(), None)?;
         SolverResult::write_report(
             &initial,
             &network.options,
@@ -264,6 +264,11 @@ impl Simulation {
         if steps == 0 {
             return Ok(());
         }
+        let shared_start = if steps > 1 {
+            solver.shared_start(network, &mut initial, plan)
+        } else {
+            None
+        };
         // A Rayon task can process several reports in its own scratch
         // space. Write directly to disjoint rows and propagate the first
         // error in report order, regardless of worker completion order.
@@ -278,7 +283,7 @@ impl Simulation {
                     let time = (i + 1) * network.options.time_options.report_timestep;
                     working.reset_for_patterns(&initial);
                     patterns.apply(working, network, time);
-                    solver.solve_step(network, working, plan, scratch)?;
+                    solver.solve_step(network, working, plan, scratch, shared_start.as_ref())?;
                     SolverResult::write_report(working, &network.options, flows, heads, demands);
                     Ok(())
                 },
