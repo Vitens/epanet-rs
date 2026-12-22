@@ -110,17 +110,15 @@ impl Network {
         let mut state = ReadState::None;
         let mut line_number: usize = 0;
 
-        // set of junction ids for which demands have been cleared
-        // which can happen on the first line of the DEMANDS section of
-        // the relevant junction
-        let mut demands_cleared: HashSet<Box<str>> = HashSet::new();
+        // The first DEMANDS row for a junction replaces its original demands.
+        let mut demands_cleared = HashSet::new();
 
         // open the INP file
         let file = File::open(inp)
             .map_err(|e| InputError::new(format!("Failed to open file '{}': {}", inp, e)))?;
 
         // create a new reader
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
         let mut line_buffer = String::with_capacity(512);
 
         // buffer for reading RULES (multiple lines)
@@ -284,11 +282,9 @@ impl Network {
             .unwrap_or(0.0);
         let pattern: Option<Box<str>> = parts.next().map(|s| s.into());
 
-        let disabled: bool = parts
+        let disabled = parts
             .next()
-            .unwrap_or("false")
-            .parse_field::<bool>("disabled")?;
-        // let disabled = false;
+            .map_or(Ok(false), |s| s.parse_field::<bool>("disabled"))?;
 
         Ok(Node {
             id,
@@ -531,7 +527,10 @@ impl Network {
         let mut status = LinkStatus::Open;
         let mut check_valve = false;
 
-        if let Some(status_str) = parts.next() {
+        // Open is the default. Avoid allocating an uppercase copy for these rows.
+        if let Some(status_str) = parts.next()
+            && !status_str.eq_ignore_ascii_case("open")
+        {
             match status_str.to_uppercase().as_str() {
                 "CV" => check_valve = true,
                 "CLOSED" => status = LinkStatus::Closed,
@@ -674,15 +673,16 @@ impl Network {
     /// Read a pattern from a parts iterator
     fn read_pattern(&mut self, line: &str) -> Result<(), InputError> {
         let mut parts = parse_line(line);
-        let id: Box<str> = parts.next().ok_or_missing("pattern id")?.into();
+        let id = parts.next().ok_or_missing("pattern id")?;
 
         let multipliers: Result<Vec<f64>, InputError> =
             parts.map(|s| s.parse_field::<f64>("multiplier")).collect();
         let multipliers = multipliers?;
 
-        if let Some(&index) = self.pattern_map.get(&id) {
+        if let Some(&index) = self.pattern_map.get(id) {
             self.patterns[index].multipliers.extend(multipliers);
         } else {
+            let id: Box<str> = id.into();
             self.pattern_map.insert(id.clone(), self.patterns.len());
             self.patterns.push(Pattern { id, multipliers });
         }
@@ -719,10 +719,10 @@ impl Network {
     fn read_demand(
         &mut self,
         line: &str,
-        demands_cleared: &mut HashSet<Box<str>>,
+        demands_cleared: &mut HashSet<usize>,
     ) -> Result<(), InputError> {
         let mut parts = parse_line(line);
-        let id: Box<str> = parts.next().ok_or_missing("node id")?.into();
+        let id = parts.next().ok_or_missing("node id")?;
         let demand = parts
             .next()
             .ok_or_missing("demand")?
@@ -731,16 +731,15 @@ impl Network {
 
         let node_index = *self
             .node_map
-            .get(&id)
+            .get(id)
             .ok_or_else(|| InputError::new(format!("Node '{}' not found for demand", id)))?;
         let node = &mut self.nodes[node_index];
 
         match &mut node.node_type {
             NodeType::Junction(junction) => {
                 // clear existing demands as this section replaces the existing demands
-                if !demands_cleared.contains(&id) {
+                if demands_cleared.insert(node_index) {
                     junction.demands.clear();
-                    demands_cleared.insert(id);
                 }
                 junction.demands.push(Demand {
                     basedemand: demand,
@@ -1424,13 +1423,28 @@ impl Network {
 }
 
 /// Strip comments (after ';') from a line and split into whitespace-separated parts
-fn parse_line(line: &str) -> std::str::SplitWhitespace<'_> {
-    line.split(';').next().unwrap_or("").split_whitespace()
+#[inline]
+fn parse_line(line: &str) -> impl Iterator<Item = &str> {
+    let fields = line.split_once(';').map_or(line, |(fields, _)| fields);
+    // Rust's ASCII splitter excludes vertical tabs. Keep the full whitespace
+    // rules for those and for lines containing non-ASCII characters.
+    if fields.is_ascii() && !fields.contains('\x0b') {
+        rayon::iter::Either::Left(fields.split_ascii_whitespace())
+    } else {
+        rayon::iter::Either::Right(fields.split_whitespace())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_line_whitespace_and_comments() {
+        for line in ["J\t1  2;comment", "J\x0b1 2", "J\u{2003}1 2;comment"] {
+            assert!(parse_line(line).eq(["J", "1", "2"]));
+        }
+    }
 
     /// Helper to create a network with default options for testing.
     /// If `with_nodes` is true, adds two default nodes: "N1" (junction) and "N2" (junction) and link L1 between them.
@@ -2028,6 +2042,30 @@ mod tests {
 
         assert_eq!(network.options.time_options.duration, 86400);
     }
+
+    #[test]
+    fn test_demand_rows_replace_initial_demand_only_once_per_node() {
+        let mut network = test_network(true);
+        let mut cleared = HashSet::new();
+        for line in ["N1 2", "N2 3", "N1 4"] {
+            network.read_demand(line, &mut cleared).unwrap();
+        }
+
+        for (id, expected) in [("N1", &[2.0, 4.0][..]), ("N2", &[3.0][..])] {
+            let NodeType::Junction(junction) = &network.nodes[network.node_map[id]].node_type
+            else {
+                panic!("Expected junction");
+            };
+            assert!(
+                junction
+                    .demands
+                    .iter()
+                    .map(|d| d.basedemand)
+                    .eq(expected.iter().copied())
+            );
+        }
+    }
+
     // ==================== Emitter Tests ====================
     #[test]
     fn test_read_emitter_basic() {

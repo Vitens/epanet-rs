@@ -225,27 +225,29 @@ impl<'de> Deserialize<'de> for Network {
 /// Crate-private utility methods to add nodes, links and rules
 impl Network {
     pub(crate) fn add_node(&mut self, node: Node) -> Result<(), InputError> {
-        if self.node_map.contains_key(&node.id) {
-            return Err(InputError::NodeExists {
-                node_id: node.id.clone(),
-            });
+        if self
+            .node_map
+            .try_insert(node.id.clone(), self.nodes.len())
+            .is_err()
+        {
+            return Err(InputError::NodeExists { node_id: node.id });
         }
-        self.node_map.insert(node.id.clone(), self.nodes.len());
         self.nodes.push(node);
         // increment the topology version
         self.topology_version += 1;
         Ok(())
     }
     pub(crate) fn add_link(&mut self, link: Link) -> Result<(), InputError> {
-        if self.link_map.contains_key(&link.id) {
-            return Err(InputError::LinkExists {
-                link_id: link.id.clone(),
-            });
-        }
         let link_index = self.links.len();
+        if self
+            .link_map
+            .try_insert(link.id.clone(), link_index)
+            .is_err()
+        {
+            return Err(InputError::LinkExists { link_id: link.id });
+        }
         let start_node = link.start_node;
         let end_node = link.end_node;
-        self.link_map.insert(link.id.clone(), link_index);
         self.links.push(link);
 
         // keep tank link lists in sync with topology
