@@ -90,6 +90,49 @@ pub struct NodeModification {
     pub rhs_add: f64,
 }
 
+/// Inputs for computing a link's 1/G_ij and Y_ij coefficients (see [`LinkTrait::coefficients`]).
+#[derive(Debug, Clone, Copy)]
+pub struct CoefficientInputs {
+    /// Current flow through the link (cfs)
+    pub q: f64,
+    /// Resistance of the link
+    pub resistance: f64,
+    /// Current setting of the link
+    pub setting: f64,
+    /// Current status of the link
+    pub status: LinkStatus,
+    /// Excess flow at the start node (used by PSV)
+    pub excess_flow_upstream: f64,
+    /// Excess flow at the end node (used by PRV)
+    pub excess_flow_downstream: f64,
+    /// Elevation of the start node (ft). Only PRV/PSV use the elevations, to translate
+    /// their pressure-style setting into absolute head at the anchor node.
+    pub elevation_upstream: f64,
+    /// Elevation of the end node (ft)
+    pub elevation_downstream: f64,
+    /// Kinematic viscosity of the fluid (ft²/s), used by Darcy-Weisbach pipes
+    pub viscosity: f64,
+}
+
+/// Inputs for updating a link's status after a flow update (see [`LinkTrait::update_status`]).
+#[derive(Debug, Clone, Copy)]
+pub struct StatusInputs {
+    /// Current setting of the link
+    pub setting: f64,
+    /// Current status of the link
+    pub status: LinkStatus,
+    /// Updated flow through the link (cfs)
+    pub flow: f64,
+    /// Head at the start node (ft)
+    pub head_upstream: f64,
+    /// Head at the end node (ft)
+    pub head_downstream: f64,
+    /// Elevation of the start node (ft). Only PRV/PSV use the elevations.
+    pub elevation_upstream: f64,
+    /// Elevation of the end node (ft)
+    pub elevation_downstream: f64,
+}
+
 pub struct LinkCoefficients {
     pub g_inv: f64,
     pub y: f64,
@@ -127,87 +170,22 @@ impl LinkCoefficients {
 
 pub trait LinkTrait {
     /// Calculate the 1/G_ij and Y_ij coefficients for the link.
-    ///
-    /// `elevation_upstream`/`elevation_downstream` are the elevations of the
-    /// link's start/end nodes (in feet). Only PRV/PSV use them, to translate
-    /// their pressure-style setting into absolute head at the anchor node.
-    #[allow(clippy::too_many_arguments)]
-    fn coefficients(
-        &self,
-        q: f64,
-        resistance: f64,
-        setting: f64,
-        status: LinkStatus,
-        excess_flow_upstream: f64,
-        excess_flow_downstream: f64,
-        elevation_upstream: f64,
-        elevation_downstream: f64,
-    ) -> LinkCoefficients;
+    fn coefficients(&self, inputs: &CoefficientInputs) -> LinkCoefficients;
     /// Calculate the resistance of the link
     fn resistance(&self) -> f64;
     /// Update the status of the link.
-    ///
-    /// `elevation_upstream`/`elevation_downstream` mirror the elevations
-    /// passed to [`LinkTrait::coefficients`] and are only consumed by PRV/PSV.
-    #[allow(clippy::too_many_arguments)]
-    fn update_status(
-        &self,
-        setting: f64,
-        status: LinkStatus,
-        flow: f64,
-        head_upstream: f64,
-        head_downstream: f64,
-        elevation_upstream: f64,
-        elevation_downstream: f64,
-    ) -> Option<LinkStatus>;
+    fn update_status(&self, inputs: &StatusInputs) -> Option<LinkStatus>;
     /// Get the initial flow of the link
     fn initial_flow(&self) -> f64;
 }
 
 impl LinkTrait for Link {
     #[inline]
-    fn coefficients(
-        &self,
-        q: f64,
-        resistance: f64,
-        setting: f64,
-        status: LinkStatus,
-        excess_flow_upstream: f64,
-        excess_flow_downstream: f64,
-        elevation_upstream: f64,
-        elevation_downstream: f64,
-    ) -> LinkCoefficients {
+    fn coefficients(&self, inputs: &CoefficientInputs) -> LinkCoefficients {
         match &self.link_type {
-            LinkType::Pipe(pipe) => pipe.coefficients(
-                q,
-                resistance,
-                setting,
-                status,
-                excess_flow_upstream,
-                excess_flow_downstream,
-                elevation_upstream,
-                elevation_downstream,
-            ),
-            LinkType::Pump(pump) => pump.coefficients(
-                q,
-                resistance,
-                setting,
-                status,
-                excess_flow_upstream,
-                excess_flow_downstream,
-                elevation_upstream,
-                elevation_downstream,
-            ),
-            LinkType::Valve(valve) => valve.coefficients(
-                q,
-                resistance,
-                setting,
-                status,
-                excess_flow_upstream,
-                excess_flow_downstream,
-                elevation_upstream,
-                elevation_downstream,
-            ),
+            LinkType::Pipe(pipe) => pipe.coefficients(inputs),
+            LinkType::Pump(pump) => pump.coefficients(inputs),
+            LinkType::Valve(valve) => valve.coefficients(inputs),
         }
     }
     #[inline]
@@ -219,44 +197,11 @@ impl LinkTrait for Link {
         }
     }
     #[inline]
-    fn update_status(
-        &self,
-        setting: f64,
-        status: LinkStatus,
-        flow: f64,
-        head_upstream: f64,
-        head_downstream: f64,
-        elevation_upstream: f64,
-        elevation_downstream: f64,
-    ) -> Option<LinkStatus> {
+    fn update_status(&self, inputs: &StatusInputs) -> Option<LinkStatus> {
         match &self.link_type {
-            LinkType::Pipe(pipe) => pipe.update_status(
-                setting,
-                status,
-                flow,
-                head_upstream,
-                head_downstream,
-                elevation_upstream,
-                elevation_downstream,
-            ),
-            LinkType::Pump(pump) => pump.update_status(
-                setting,
-                status,
-                flow,
-                head_upstream,
-                head_downstream,
-                elevation_upstream,
-                elevation_downstream,
-            ),
-            LinkType::Valve(valve) => valve.update_status(
-                setting,
-                status,
-                flow,
-                head_upstream,
-                head_downstream,
-                elevation_upstream,
-                elevation_downstream,
-            ),
+            LinkType::Pipe(pipe) => pipe.update_status(inputs),
+            LinkType::Pump(pump) => pump.update_status(inputs),
+            LinkType::Valve(valve) => valve.update_status(inputs),
         }
     }
     fn initial_flow(&self) -> f64 {

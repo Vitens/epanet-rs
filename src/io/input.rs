@@ -6,7 +6,6 @@ use std::str::FromStr;
 
 use hashbrown::HashSet;
 
-use crate::constants::VISCOSITY;
 use crate::error::*;
 use crate::model::control::{Control, ControlCondition};
 use crate::model::curve::{Curve, HeadCurve, ValveCurve};
@@ -567,7 +566,6 @@ impl Network {
                 minor_loss,
                 check_valve,
                 headloss_formula,
-                viscosity: VISCOSITY,
             }),
             initial_status: status,
             vertices: None,
@@ -1483,7 +1481,6 @@ mod tests {
                         check_valve: false,
                         headloss_formula: HeadlossFormula::HazenWilliams,
                         minor_loss: 0.0,
-                        viscosity: VISCOSITY,
                     }),
                     start_node: 0,
                     end_node: 1,
@@ -2144,7 +2141,6 @@ mod tests {
                     check_valve: false,
                     headloss_formula: HeadlossFormula::HazenWilliams,
                     minor_loss: 0.0,
-                    viscosity: VISCOSITY,
                 }),
                 start_node: 0,
                 end_node: 1,

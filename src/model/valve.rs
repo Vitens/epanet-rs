@@ -2,7 +2,9 @@
 
 use crate::constants::*;
 use crate::model::curve::{Curve, ValveCurve};
-use crate::model::link::{LinkCoefficients, LinkStatus, LinkTrait, NodeModification};
+use crate::model::link::{
+    CoefficientInputs, LinkCoefficients, LinkStatus, LinkTrait, NodeModification, StatusInputs,
+};
 use crate::model::options::SimulationOptions;
 use crate::model::units::{Ft, UnitConversion, UnitSystem};
 use serde::{Deserialize, Serialize};
@@ -33,17 +35,17 @@ pub struct Valve {
 
 impl LinkTrait for Valve {
     #[inline]
-    fn coefficients(
-        &self,
-        q: f64,
-        _resistance: f64,
-        setting: f64,
-        status: LinkStatus,
-        excess_flow_upstream: f64,
-        excess_flow_downstream: f64,
-        elevation_upstream: f64,
-        elevation_downstream: f64,
-    ) -> LinkCoefficients {
+    fn coefficients(&self, inputs: &CoefficientInputs) -> LinkCoefficients {
+        let CoefficientInputs {
+            q,
+            setting,
+            status,
+            excess_flow_upstream,
+            excess_flow_downstream,
+            elevation_upstream,
+            elevation_downstream,
+            ..
+        } = *inputs;
         // if the valve is closed, fixed closed, or XPressure, return a high resistance valve
         if status == LinkStatus::Closed
             || status == LinkStatus::TempClosed
@@ -115,16 +117,16 @@ impl LinkTrait for Valve {
         SMALL_VALUE
     }
 
-    fn update_status(
-        &self,
-        setting: f64,
-        status: LinkStatus,
-        q: f64,
-        head_upstream: f64,
-        head_downstream: f64,
-        elevation_upstream: f64,
-        elevation_downstream: f64,
-    ) -> Option<LinkStatus> {
+    fn update_status(&self, inputs: &StatusInputs) -> Option<LinkStatus> {
+        let StatusInputs {
+            setting,
+            status,
+            flow: q,
+            head_upstream,
+            head_downstream,
+            elevation_upstream,
+            elevation_downstream,
+        } = *inputs;
         match self.valve_type {
             ValveType::PRV => {
                 let target_head = setting + elevation_downstream;
