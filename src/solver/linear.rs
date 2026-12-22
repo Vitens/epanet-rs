@@ -5,6 +5,7 @@
 //! record those visits once. Numerical solves then only touch the coefficients,
 //! a dense work column and the factor. Supernodal systems stay with faer.
 
+use super::lanes::{Lanes, Pair};
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::cholesky::llt::factor::LltError::NonPositivePivot;
 use faer::sparse::linalg::LltError;
@@ -25,10 +26,10 @@ enum Plan {
     General(SymbolicSparseColMat<usize>),
 }
 
-pub(super) struct LinearScratch {
-    factor: Vec<f64>,
-    work: Vec<f64>,
-    x: Vec<f64>,
+pub(super) struct LinearScratch<T = f64> {
+    factor: Vec<T>,
+    work: Vec<T>,
+    x: Vec<T>,
     buffer: MemBuffer,
 }
 
@@ -63,7 +64,7 @@ impl LinearSolver {
         self.symbolic.perm().unwrap().arrays().0
     }
 
-    pub(super) fn scratch(&self) -> LinearScratch {
+    pub(super) fn scratch<T: Lanes>(&self) -> LinearScratch<T> {
         let (size, req) = match &self.plan {
             Plan::Simplicial(_) => (self.symbolic.nrows(), StackReq::empty()),
             Plan::General(_) => {
@@ -79,9 +80,9 @@ impl LinearSolver {
             }
         };
         LinearScratch {
-            factor: vec![0.0; self.symbolic.len_val()],
-            x: vec![0.0; size],
-            work: vec![0.0; size],
+            factor: vec![T::default(); self.symbolic.len_val()],
+            x: vec![T::default(); size],
+            work: vec![T::default(); size],
             buffer: MemBuffer::new(req),
         }
     }
@@ -102,11 +103,11 @@ impl LinearSolver {
         Some(scratch.factor)
     }
 
-    pub(super) fn solve_factored(
+    pub(super) fn solve_factored<T: Lanes>(
         &self,
         factor: &[f64],
-        rhs: &mut [f64],
-        scratch: &mut LinearScratch,
+        rhs: &mut [T],
+        scratch: &mut LinearScratch<T>,
     ) {
         let Plan::Simplicial(plan) = &self.plan else {
             unreachable!()
@@ -115,7 +116,7 @@ impl LinearSolver {
         let x = &mut scratch.x;
         let mut start = 0;
         for (k, row) in plan.rows.iter().enumerate() {
-            let inv = factor[plan.columns[k] as usize];
+            let inv = T::from(factor[plan.columns[k] as usize]);
             x[k] = Self::forward_row(
                 &plan.forward[start..row.end_steps as usize],
                 factor,
@@ -128,11 +129,31 @@ impl LinearSolver {
     }
 
     #[inline]
-    fn forward_row(entries: &[(u32, u32)], factor: &[f64], x: &[f64], mut y: f64) -> f64 {
+    fn forward_row<T: Lanes, F: Copy + Into<T>>(
+        entries: &[(u32, u32)],
+        factor: &[F],
+        x: &[T],
+        mut y: T,
+    ) -> T {
         for &(j, p) in entries {
-            y -= factor[p as usize] * x[j as usize];
+            y -= factor[p as usize].into() * x[j as usize];
         }
         y
+    }
+
+    pub(super) fn solve_pair(
+        &self,
+        values: &[Pair],
+        rhs: &mut [Pair],
+        scratch: &mut LinearScratch<Pair>,
+    ) -> Result<(), LltError> {
+        let Plan::Simplicial(plan) = &self.plan else {
+            unreachable!()
+        };
+        let perm = self.permutation();
+        plan.factorize_and_forward_solve(values, rhs, perm, scratch)?;
+        plan.backward_solve(&scratch.factor, rhs, perm, &mut scratch.x);
+        Ok(())
     }
 
     pub(super) fn solve(
@@ -291,12 +312,12 @@ impl SimplicialPlan {
         }
     }
 
-    fn factorize_and_forward_solve(
+    fn factorize_and_forward_solve<T: Lanes>(
         &self,
-        values: &[f64],
-        rhs: &[f64],
+        values: &[T],
+        rhs: &[T],
         perm: &[usize],
-        scratch: &mut LinearScratch,
+        scratch: &mut LinearScratch<T>,
     ) -> Result<(), LltError> {
         let LinearScratch {
             factor, work, x, ..
@@ -305,55 +326,74 @@ impl SimplicialPlan {
         let mut start = 0;
         for (k, row) in self.rows.iter().enumerate() {
             let mut d = values[row.diagonal as usize];
-            for &(j, p) in &self.input[begin..row.end_input as usize] {
-                work[j as usize] = 0.0 + values[p as usize];
-            }
-            for step in &self.steps[start..row.end_steps as usize] {
-                let j = step.column as usize;
-                let col = step.start as usize;
-                let pos = step.target as usize;
-                let lkj = work[j] * factor[col];
-                work[j] = 0.0;
-                for (&i, &lij) in self.indices[col + 1..pos].iter().zip(&factor[col + 1..pos]) {
-                    work[i as usize] -= lij * lkj;
-                }
+            let mut y = rhs[perm[k]];
+            if row.end_steps as usize == start + 1 {
+                // A row with one predecessor cannot have fill-in. Its
+                // only off-diagonal is directly available in the input.
+                let step = &self.steps[start];
+                let lkj = (T::default() + values[self.input[begin].1 as usize])
+                    * factor[step.start as usize];
+                factor[step.target as usize] = lkj;
                 d -= lkj * lkj;
-                factor[pos] = lkj;
+                y -= lkj * x[step.column as usize];
+            } else if row.end_steps as usize != start {
+                for &(j, p) in &self.input[begin..row.end_input as usize] {
+                    work[j as usize] = T::default() + values[p as usize];
+                }
+                for step in &self.steps[start..row.end_steps as usize] {
+                    let j = step.column as usize;
+                    let col = step.start as usize;
+                    let pos = step.target as usize;
+                    let lkj = work[j] * factor[col];
+                    work[j] = T::default();
+                    for t in col + 1..pos {
+                        work[self.indices[t] as usize] -= factor[t] * lkj;
+                    }
+                    d -= lkj * lkj;
+                    factor[pos] = lkj;
+                }
+                y = LinearSolver::forward_row(
+                    &self.forward[start..row.end_steps as usize],
+                    factor,
+                    x,
+                    y,
+                );
             }
             // All touched work entries have been consumed and cleared.
             // A retry after grounding a node can reuse this scratch.
-            if d <= 0.0 || d.is_nan() {
+            if !d.positive() {
                 return Err(NonPositivePivot { index: k + 1 }.into());
             }
             // Both triangular solves multiply by this reciprocal. Fuse
             // the forward solve into factorization while the row is hot.
-            let inv = d.sqrt().recip();
+            let inv = d.inv_sqrt();
             factor[self.columns[k] as usize] = inv;
-            x[k] = LinearSolver::forward_row(
-                &self.forward[start..row.end_steps as usize],
-                factor,
-                x,
-                rhs[perm[k]],
-            ) * inv;
+            x[k] = y * inv;
             begin = row.end_input as usize;
             start = row.end_steps as usize;
         }
         Ok(())
     }
 
-    fn backward_solve(&self, factor: &[f64], rhs: &mut [f64], perm: &[usize], x: &mut [f64]) {
+    fn backward_solve<T: Lanes, F: Copy + Into<T>>(
+        &self,
+        factor: &[F],
+        rhs: &mut [T],
+        perm: &[usize],
+        x: &mut [T],
+    ) {
         for (k, bounds) in self.columns.windows(2).enumerate().rev() {
             let col = bounds[0] as usize;
             let end = bounds[1] as usize;
-            let mut sum = 0.0;
+            let mut sum = T::default();
             for (&i, &lik) in self.indices[col + 1..end]
                 .iter()
                 .zip(&factor[col + 1..end])
                 .rev()
             {
-                sum += lik * x[i as usize];
+                sum += lik.into() * x[i as usize];
             }
-            x[k] = (x[k] - sum) * factor[col];
+            x[k] = (x[k] - sum) * factor[col].into();
             rhs[perm[k]] = x[k];
         }
     }
@@ -378,6 +418,40 @@ mod tests {
             }
         }
         SparseColMat::try_new_from_triplets(n, n, &entries).unwrap()
+    }
+
+    #[test]
+    fn paired_solves_match_independent_systems_and_flag_either_bad_pivot() {
+        let n = 83;
+        let a = matrix(n, false);
+        let solver = LinearSolver::new(&a.symbolic().to_owned().unwrap()).unwrap();
+        let mut scratch = solver.scratch();
+        let mut values: Vec<_> = a.val().iter().map(|&v| Pair([v, v * 1.25])).collect();
+        let b: Vec<_> = (0..n).map(|i| Pair([i as f64, 15.0 - i as f64])).collect();
+        let pivot = a.symbolic().col_ptr()[solver.permutation()[n - 1]];
+        for lane in 0..2 {
+            let good = values[pivot].0[lane];
+            values[pivot].0[lane] = -1.0;
+            assert!(matches!(
+                solver.solve_pair(&values, &mut b.clone(), &mut scratch),
+                Err(LltError::Numeric(NonPositivePivot { index })) if index == n
+            ));
+            values[pivot].0[lane] = good;
+        }
+        let mut actual = b.clone();
+        solver
+            .solve_pair(&values, &mut actual, &mut scratch)
+            .unwrap();
+        for lane in 0..2 {
+            let matrix: Vec<_> = values.iter().map(|v| v.0[lane]).collect();
+            let mut rhs: Vec<_> = b.iter().map(|v| v.0[lane]).collect();
+            solver
+                .solve(&matrix, &mut rhs, &mut solver.scratch())
+                .unwrap();
+            for (pair, scalar) in actual.iter().zip(rhs) {
+                assert_eq!(pair.0[lane].to_bits(), scalar.to_bits());
+            }
+        }
     }
 
     #[test]

@@ -168,35 +168,46 @@ impl PipeLoss {
     #[inline]
     fn dw_coefficients(&self, q: f64, r: f64) -> (f64, f64) {
         let q_abs = q.abs();
-        let ml = self.minor_loss;
         let s = self.viscosity_diameter;
-        // Laminar flow (Re <= 2000)
-        // use Hagen-Poiseuille formula
         if q_abs <= A2 * s {
-            let r = 16.0 * PI * s * r;
-            let hloss = q * (r + ml * q_abs);
-            let hgrad = r + 2.0 * ml * q_abs;
-
-            (1.0 / hgrad, hloss / hgrad)
+            self.laminar(q, r)
         } else {
-            // Turbulent flow (Re > 2000)
-            let (f, dfdq) = self.dw_friction_factor(q_abs, s);
-
-            let r1 = f * r + ml;
-            let hloss = r1 * q_abs * q;
-            let hgrad = (2.0 * r1 * q_abs) + (dfdq * r * q_abs.powi(2));
-
-            (1.0 / hgrad, hloss / hgrad)
+            self.nonlinear(q, r, q_abs / s >= A1)
         }
+    }
+
+    /// Hagen-Poiseuille formula for laminar flow (Re <= 2000).
+    #[inline]
+    fn laminar(&self, q: f64, r: f64) -> (f64, f64) {
+        let q_abs = q.abs();
+        let s = self.viscosity_diameter;
+        let ml = self.minor_loss;
+        let r = 16.0 * PI * s * r;
+        let hloss = q * (r + ml * q_abs);
+        let hgrad = r + 2.0 * ml * q_abs;
+
+        (1.0 / hgrad, hloss / hgrad)
+    }
+
+    #[inline(always)]
+    fn nonlinear(&self, q: f64, r: f64, turbulent: bool) -> (f64, f64) {
+        let q_abs = q.abs();
+        let ml = self.minor_loss;
+        let (f, dfdq) = self.dw_friction_factor(q_abs, self.viscosity_diameter, turbulent);
+        let r1 = f * r + ml;
+        let hloss = r1 * q_abs * q;
+        let hgrad = (2.0 * r1 * q_abs) + (dfdq * r * q_abs.powi(2));
+
+        (1.0 / hgrad, hloss / hgrad)
     }
 
     #[inline(always)]
     // Calculate the Darcy Weisbach friction factor and its derivative
-    fn dw_friction_factor(&self, q: f64, s: f64) -> (f64, f64) {
+    fn dw_friction_factor(&self, q: f64, s: f64, turbulent: bool) -> (f64, f64) {
         let w = q / s;
         // Re >= 4000, use Swamee & Jain approximation
 
-        if w >= A1 {
+        if turbulent {
             // let y1 = A8 / w.powf(0.9);
             let y1 = A8 / fastapprox::fast::pow(w as f32, 0.9) as f64;
             let y2 = self.scaled_roughness + y1;
@@ -223,6 +234,89 @@ impl PipeLoss {
             let dfdq = (x2 + r * (2.0 * x3 + r * 3.0 * x4)) / s / A2;
 
             (f, dfdq)
+        }
+    }
+
+    pub(crate) fn supports_batch(&self) -> bool {
+        self.headloss_formula == HeadlossFormula::DarcyWeisbach && !self.check_valve
+    }
+
+    /// Reorder only the independent coefficient evaluations. The Jacobian
+    /// entries are scattered in the original network order after this pass.
+    pub(crate) fn batch<const N: usize>(
+        pipes: &[(usize, Self)],
+        resistances: &[f64],
+        statuses: &[LinkStatus],
+        flow: impl Fn(usize, usize) -> f64,
+        mut store: impl FnMut(usize, usize, (f64, f64)),
+    ) {
+        if pipes.is_empty() {
+            return;
+        }
+        // Each queue entry identifies a pipe and a report within the block.
+        // Limiting blocks to 256 evaluations keeps all four queues in 1 KiB.
+        const BLOCK: usize = u8::MAX as usize + 1;
+        let mut ids = [[0u8; BLOCK]; 4];
+        for block in pipes.chunks(BLOCK / N) {
+            let mut lengths = [0; 4];
+            for (j, &(i, pipe)) in block.iter().enumerate() {
+                let s = pipe.viscosity_diameter;
+                let closed = matches!(statuses[i], LinkStatus::Closed | LinkStatus::TempClosed);
+                for lane in 0..N {
+                    let q = flow(i, lane).abs();
+                    let laminar = q <= A2 * s;
+                    let turbulent = q / s >= A1;
+                    // 0 laminar, 1 transitional, 2 turbulent, 3 closed.
+                    let group = usize::from(!laminar) * (1 + usize::from(turbulent));
+                    let group = if closed { 3 } else { group };
+                    ids[group][lengths[group]] = (j * N + lane) as u8;
+                    lengths[group] += 1;
+                }
+            }
+            let entry = |id: u8| {
+                let (i, pipe) = block[id as usize / N];
+                let lane = id as usize % N;
+                (i, lane, pipe, flow(i, lane))
+            };
+            for &id in &ids[0][..lengths[0]] {
+                let (i, lane, pipe, q) = entry(id);
+                store(i, lane, pipe.laminar(q, resistances[i]));
+            }
+            Self::nonlinear_batch::<false>(&ids[1][..lengths[1]], &entry, resistances, &mut store);
+            Self::nonlinear_batch::<true>(&ids[2][..lengths[2]], &entry, resistances, &mut store);
+            for &id in &ids[3][..lengths[3]] {
+                let (i, lane, _, q) = entry(id);
+                store(i, lane, (1.0 / BIG_VALUE, q));
+            }
+        }
+    }
+
+    #[inline]
+    fn nonlinear_batch<const TURBULENT: bool>(
+        ids: &[u8],
+        entry: impl Fn(u8) -> (usize, usize, Self, f64),
+        resistances: &[f64],
+        mut store: impl FnMut(usize, usize, (f64, f64)),
+    ) {
+        // Keep gathers and scatters outside the arithmetic loop. With a
+        // common Reynolds regime LLVM can vectorize all four evaluations.
+        const WIDTH: usize = 4;
+        let mut chunks = ids.chunks_exact(WIDTH);
+        for chunk in &mut chunks {
+            let inputs: [_; WIDTH] = std::array::from_fn(|k| entry(chunk[k]));
+            let r = inputs.map(|(i, _, _, _)| resistances[i]);
+            let mut coeff = [(0.0, 0.0); WIDTH];
+            for k in 0..WIDTH {
+                let (_, _, pipe, q) = inputs[k];
+                coeff[k] = pipe.nonlinear(q, r[k], TURBULENT);
+            }
+            for k in 0..WIDTH {
+                store(inputs[k].0, inputs[k].1, coeff[k]);
+            }
+        }
+        for &id in chunks.remainder() {
+            let (i, lane, pipe, q) = entry(id);
+            store(i, lane, pipe.nonlinear(q, resistances[i], TURBULENT));
         }
     }
 }
@@ -261,5 +355,64 @@ impl UnitConversion for Pipe {
         if self.headloss_formula == HeadlossFormula::DarcyWeisbach {
             self.roughness *= options.unit_system.per_feet();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_batch<const N: usize>() {
+        // Sparse link ids, more than one 256-entry block, and scalar tails.
+        // Shift the flow regime across reports for the same pipe.
+        const LINKS: usize = 601;
+        let ratios = [0.0, -0.0, A2, -A2, 2300.0, -2468.0, A1, -5800.0, 8000.0];
+        let mut pipes = Vec::new();
+        let mut flows = [[0.0; N]; LINKS];
+        let mut resistances = [0.0; LINKS];
+        let mut statuses = [LinkStatus::Open; LINKS];
+        let mut expected = [[None; N]; LINKS];
+        for i in (0..LINKS).step_by(2) {
+            let s = 1e-5 + i as f64 * 1e-9;
+            let pipe = PipeLoss {
+                headloss_formula: HeadlossFormula::DarcyWeisbach,
+                check_valve: false,
+                minor_loss: (i % 7) as f64 * 0.02,
+                scaled_roughness: i as f64 * 1e-6,
+                viscosity_diameter: s,
+            };
+            resistances[i] = 100.0 + i as f64;
+            statuses[i] = match i % 23 {
+                1 => LinkStatus::Closed,
+                2 => LinkStatus::TempClosed,
+                _ => LinkStatus::Open,
+            };
+            for (lane, q) in flows[i].iter_mut().enumerate() {
+                *q = s * ratios[(i + 4 * lane) % ratios.len()];
+                let (g, y) = pipe.coefficients(*q, resistances[i], statuses[i]);
+                expected[i][lane] = Some((g.to_bits(), y.to_bits()));
+            }
+            pipes.push((i, pipe));
+        }
+        let mut actual = [[None; N]; LINKS];
+        PipeLoss::batch::<N>(
+            &pipes,
+            &resistances,
+            &statuses,
+            |i, lane| flows[i][lane],
+            |i, lane, (g, y)| {
+                assert!(actual[i][lane].is_none());
+                actual[i][lane] = Some((g.to_bits(), y.to_bits()));
+            },
+        );
+        for i in 0..LINKS {
+            assert_eq!(actual[i], expected[i], "link {i}, {N} reports");
+        }
+    }
+
+    #[test]
+    fn batched_dw_matches_scalar_for_mixed_regimes_and_tail() {
+        check_batch::<1>();
+        check_batch::<2>();
     }
 }

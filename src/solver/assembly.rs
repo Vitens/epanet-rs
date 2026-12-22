@@ -1,5 +1,6 @@
 //! Assembly of the Jacobian matrix and right-hand side vector for the GGA system.
 
+use super::lanes::Lanes;
 use crate::constants::{PDA_MIN_DIFF, SMALL_VALUE};
 use crate::model::link::{CoefficientInputs, LinkTrait, LinkType};
 use crate::model::network::Network;
@@ -8,20 +9,37 @@ use crate::model::options::DemandModel;
 use crate::model::valve::ValveType;
 use crate::solver::hydraulicsolver::HydraulicSolver;
 use crate::solver::matrix::ResistanceCoefficients;
-use crate::solver::plan::{Endpoints, SolvePlan};
+use crate::solver::plan::{Endpoints, InteriorLink, SolvePlan};
 use crate::solver::state::SolverState;
+
+impl InteriorLink {
+    #[inline]
+    pub(super) fn accumulate<T: Lanes>(
+        &self,
+        values: &mut [T],
+        rhs: &mut [T],
+        residual: T,
+        g_inv: T,
+    ) {
+        values[self.diag_u as usize] += g_inv;
+        rhs[self.u as usize] -= residual;
+        values[self.diag_v as usize] += g_inv;
+        rhs[self.v as usize] += residual;
+        values[self.off_diag as usize] -= g_inv;
+    }
+}
 
 impl Endpoints {
     /// Called only for enabled links. An unnumbered endpoint is then a
     /// fixed head and its matrix term moves to the right-hand side.
     #[inline]
-    pub(super) fn add_rhs(
+    pub(super) fn add_rhs<T: Lanes>(
         &self,
-        rhs: &mut [f64],
+        rhs: &mut [T],
         unknowns: &[Option<usize>],
-        heads: &[f64],
-        residual: f64,
-        g_inv: f64,
+        heads: &[T],
+        residual: T,
+        g_inv: T,
     ) {
         let u = unknowns[self.start];
         let v = unknowns[self.end];
@@ -130,23 +148,28 @@ impl HydraulicSolver {
         // viscosity is a global option, compute it once per assembly
         let viscosity = network.options.kinematic_viscosity();
 
+        crate::model::pipe::PipeLoss::batch::<1>(
+            &plan.batched_pipes,
+            &state.resistances,
+            &state.statuses,
+            |i, _| state.flows[i],
+            |i, _, coeff| (link_coefficients.g_inv[i], link_coefficients.y[i]) = coeff,
+        );
         // Preserve the original accumulation order, including parallel pipes.
         for (i, prepared) in plan.interior.iter().enumerate() {
             if let Some(p) = prepared {
                 let q = state.flows[i];
-                let (g_inv, y) = p.loss.coefficients(
-                    q,
-                    state.resistances[i],
-                    state.settings[i],
-                    state.statuses[i],
-                );
-                link_coefficients.g_inv[i] = g_inv;
-                link_coefficients.y[i] = y;
-                values[p.diag_u as usize] += g_inv;
-                rhs[p.u as usize] -= q - y;
-                values[p.diag_v as usize] += g_inv;
-                rhs[p.v as usize] += q - y;
-                values[p.off_diag as usize] -= g_inv;
+                if let Some(loss) = p.loss {
+                    (link_coefficients.g_inv[i], link_coefficients.y[i]) = loss.coefficients(
+                        q,
+                        state.resistances[i],
+                        state.settings[i],
+                        state.statuses[i],
+                    );
+                }
+                let g_inv = link_coefficients.g_inv[i];
+                let y = link_coefficients.y[i];
+                p.accumulate(values, rhs, q - y, g_inv);
                 continue;
             }
 
