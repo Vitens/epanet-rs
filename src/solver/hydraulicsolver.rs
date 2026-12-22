@@ -1,6 +1,8 @@
 //! Hydraulic solver based on the Global Gradient Algorithm (Todini & Pilati, 1987).
 
+use crate::solver::linear::LinearScratch;
 pub use crate::solver::linear::LinearSolver;
+use crate::solver::plan::SolvePlan;
 use faer::linalg::cholesky::llt::factor::LltError::NonPositivePivot;
 use faer::sparse::linalg::LltError;
 use faer::sparse::{SparseColMat, SymbolicSparseColMat};
@@ -71,6 +73,17 @@ pub struct HydraulicSolver {
     pub topology_version: u32,
 }
 
+/// Mutable numerical storage, private to one worker. The solver and the
+/// simulation plan are shared read-only between independent time steps.
+pub(crate) struct SolveScratch {
+    values: Vec<f64>,
+    rhs: Vec<f64>,
+    link_coefficients: ResistanceCoefficients,
+    excess_flows: Vec<f64>,
+    grounded_nodes: Vec<bool>,
+    linear: LinearScratch,
+}
+
 impl HydraulicSolver {
     pub fn new(network: &Network) -> Result<Self, SolverError> {
         // build the sparsity pattern and the global unknown-numbering map
@@ -107,33 +120,57 @@ impl HydraulicSolver {
         network: &Network,
         state: &SolverState,
     ) -> Result<SolverState, SolverError> {
-        // check if there have been changes to the network since the solver was created
+        self.check_versions(network, state)?;
+        let plan = SolvePlan::new(self, network);
+        let mut state = state.clone();
+        self.solve_step(network, &mut state, &plan, &mut self.scratch())?;
+        Ok(state)
+    }
 
-        // if the topology version has changed, return an error
+    pub(crate) fn check_versions(
+        &self,
+        network: &Network,
+        state: &SolverState,
+    ) -> Result<(), SolverError> {
         if network.topology_version != self.topology_version {
             return Err(SolverError::StaleTopology);
         }
-        // if the properties version has changed, return an error
-        if network.properties_version != state.properties_version
-            || network.topology_version != self.topology_version
-        {
+        if network.properties_version != state.properties_version {
             return Err(SolverError::StaleProperties);
         }
+        Ok(())
+    }
 
-        // clone the solver state to avoid modifying the original
-        let mut state = state.clone();
+    pub(crate) fn scratch(&self) -> SolveScratch {
+        SolveScratch {
+            values: vec![0.0; self.sparsity_pattern.compute_nnz()],
+            rhs: vec![0.0; self.sparsity_pattern.nrows()],
+            link_coefficients: ResistanceCoefficients::new(self.csc_indices.len()),
+            excess_flows: vec![0.0; self.node_to_unknown.len()],
+            grounded_nodes: vec![false; self.node_to_unknown.len()],
+            linear: self.symbolic_llt.scratch(),
+        }
+    }
 
-        let unknown_nodes = self.node_to_unknown.iter().filter(|&x| x.is_some()).count();
-
-        let mut values = vec![0.0; self.sparsity_pattern.as_ref().row_idx().len()];
-        let mut rhs = vec![0.0; unknown_nodes];
-
-        let mut link_coefficients = ResistanceCoefficients::new(network.links.len());
-        let mut linear = self.symbolic_llt.scratch();
-
-        let mut excess_flows = vec![0.0; network.nodes.len()];
-
-        let mut grounded_nodes = vec![false; network.nodes.len()];
+    /// The caller checks versions before preparing a run. Within a run the
+    /// network is immutable, even when controls change the working state.
+    pub(crate) fn solve_step(
+        &self,
+        network: &Network,
+        state: &mut SolverState,
+        plan: &SolvePlan,
+        scratch: &mut SolveScratch,
+    ) -> Result<(), SolverError> {
+        let SolveScratch {
+            values,
+            rhs,
+            link_coefficients,
+            excess_flows,
+            grounded_nodes,
+            linear,
+        } = scratch;
+        grounded_nodes.fill(false);
+        let mut has_grounded_nodes = false;
 
         // Adaptive under-relaxation: full Newton steps while residuals fall,
         // damp when the relative change starts increasing (limit cycles).
@@ -145,72 +182,61 @@ impl HydraulicSolver {
             rhs.fill(0.0);
 
             if network.contains_pressure_control_valve {
-                self.calculate_excess_flows(network, &state, &mut excess_flows);
+                self.calculate_excess_flows(network, state, excess_flows);
             }
 
-            // assemble the Jacobian matrix
-            self.assemble_jacobian(
+            self.assemble_prepared(
                 network,
-                &mut state,
-                &mut values,
-                &mut rhs,
-                &mut link_coefficients,
-                &excess_flows,
-                &grounded_nodes,
+                state,
+                plan,
+                values,
+                rhs,
+                link_coefficients,
+                excess_flows,
             );
+            if has_grounded_nodes {
+                self.grounded_node_contributions(values, grounded_nodes);
+            }
 
-            match self.symbolic_llt.solve(&values, &mut rhs, &mut linear) {
+            match self.symbolic_llt.solve(values, rhs, linear) {
                 Ok(()) => {}
                 Err(LltError::Numeric(NonPositivePivot { index })) => {
-                    // get the original unknown index from the AMD permutation and translate it to a node index in the network
-                    let original_unknown = self.perm_fwd[index - 1];
-                    let node_index = self
-                        .node_to_unknown
-                        .iter()
-                        .position(|&x| x.is_some() && x.unwrap() == original_unknown)
-                        .unwrap();
-
-                    // if the factorization failed, attempt to fix the problem by first fixing a possible bad valve
-                    if self.fix_bad_valve(network, node_index, &mut state.statuses) {
+                    let node = plan.unknowns[self.perm_fwd[index - 1]];
+                    if self.fix_bad_valve(network, node, &mut state.statuses) {
                         continue 'gga;
                     }
-                    // otherwise, ground the node causing the disconnect with a virtual reservoir
-                    if !grounded_nodes[node_index] {
-                        warn!(
-                            "Grounding node '{}' with virtual reservoir (elevation 0) to fix singular matrix",
-                            network.nodes[node_index].id
-                        );
-                        grounded_nodes[node_index] = true;
-                        continue 'gga;
+                    if grounded_nodes[node] {
+                        let err = SolverError::SingularMatrix {
+                            node_id: network.nodes[node].id.clone(),
+                        };
+                        error!("{}", err);
+                        return Err(err);
                     }
-                    let err = SolverError::SingularMatrix {
-                        node_id: network.nodes[node_index].id.clone(),
-                    };
-                    error!("{}", err);
-                    return Err(err);
+                    warn!(
+                        "Grounding node '{}' with virtual reservoir (elevation 0) to fix singular matrix",
+                        network.nodes[node].id
+                    );
+                    grounded_nodes[node] = true;
+                    has_grounded_nodes = true;
+                    continue 'gga;
                 }
                 Err(e) => {
                     return Err(SolverError::Factorization(e.to_string()));
                 }
             };
 
-            // update the heads for the unknown nodes
-            for (global, &head_id) in self.node_to_unknown.iter().enumerate() {
-                if let Some(i) = head_id {
-                    state.heads[global] = rhs[i];
-                }
+            let coefficients = &*link_coefficients;
+
+            for (&node, &head) in plan.unknowns.iter().zip(rhs.iter()) {
+                state.heads[node] = head;
             }
 
-            // update the links and emitters and gather iteration statistics
-            let mut stats =
-                self.update_links(network, &mut state, &link_coefficients, damping_factor);
-            self.update_emitter_flows(network, &mut state, &mut stats, damping_factor);
-
-            // close/open links connected to tanks based on tank level
-            self.update_tank_links(network, &mut state);
+            let mut stats = self.update_links(network, state, plan, coefficients, damping_factor);
+            self.update_emitter_flows(network, state, &mut stats, damping_factor, &plan.emitters);
+            self.update_tank_links(network, state, &plan.tanks);
 
             if network.options.demand_model == DemandModel::PDA {
-                self.update_demand_flows(network, &mut state, &mut stats, damping_factor);
+                self.update_demand_flows(network, state, &mut stats, damping_factor);
             }
 
             // Apply damping to attempt to stabilize the solution
@@ -251,27 +277,25 @@ impl HydraulicSolver {
                 && stats.max_dq_converted(&network.options) < max_flow_change
             {
                 // if pressure controls are active, apply them and continue the iteration
-                if self.apply_pressure_controls(network, &mut state) {
+                if self.apply_pressure_controls(network, state) {
                     continue 'gga;
                 }
 
-                // calculate the flow balance, update the node demands
-                let flow_balance = self.flow_balance(network, &state.demands, &state.flows);
+                if log::log_enabled!(log::Level::Debug) {
+                    let balance = self.flow_balance(network, &state.demands, &state.flows);
+                    debug!(
+                        "Converged in {} iterations: Error = {:.4}, Supply = {:.4}, Demand = {:.4}",
+                        iteration, balance.error, balance.total_supply, balance.total_demand
+                    );
+                }
                 if network.options.demand_model == DemandModel::PDA {
-                    state.demands = state.demand_flows.clone();
+                    state.demands.copy_from_slice(&state.demand_flows);
                 }
-                for i in 0..state.emitter_flows.len() {
-                    state.demands[i] += state.emitter_flows[i];
+                for (demand, emitter) in state.demands.iter_mut().zip(&state.emitter_flows) {
+                    *demand += emitter;
                 }
-                debug!(
-                    "Converged in {} iterations: Error = {:.4}, Supply = {:.4}, Demand = {:.4}",
-                    iteration,
-                    flow_balance.error,
-                    flow_balance.total_supply,
-                    flow_balance.total_demand
-                );
 
-                return Ok(state);
+                return Ok(());
             }
         }
         Err(SolverError::MaxIterations {
@@ -308,20 +332,19 @@ impl HydraulicSolver {
         &self,
         network: &Network,
         state: &mut SolverState,
+        plan: &SolvePlan,
         coefficients: &ResistanceCoefficients,
         damping_factor: f64,
     ) -> IterationStatistics {
         let mut stats = IterationStatistics::default();
 
-        for (i, link) in network.links.iter().enumerate() {
-            // skip if the start/end node is disabled
-            if network.nodes[link.start_node].disabled || network.nodes[link.end_node].disabled {
-                // set flow to zero
+        for (i, endpoints) in plan.endpoints.iter().enumerate() {
+            if endpoints.disabled {
                 state.flows[i] = 0.0;
                 continue;
             }
 
-            let dh = state.heads[link.start_node] - state.heads[link.end_node];
+            let dh = state.heads[endpoints.start] - state.heads[endpoints.end];
             let g_inv = coefficients.g_inv[i];
             let y = coefficients.y[i];
 
@@ -337,28 +360,32 @@ impl HydraulicSolver {
             // update the link flow
             state.flows[i] -= dq;
 
-            // check if the status of the link has changed
-            let new_status = link.update_status(&StatusInputs {
-                setting: state.settings[i],
-                status: state.statuses[i],
-                flow: state.flows[i],
-                head_upstream: state.heads[link.start_node],
-                head_downstream: state.heads[link.end_node],
-                elevation_upstream: network.nodes[link.start_node].elevation,
-                elevation_downstream: network.nodes[link.end_node].elevation,
-            });
+            // Pipes only reopen after a temporary closure. Throttle valves
+            // never change status here. Other devices use the full status check.
+            if !endpoints.passive || state.statuses[i] == LinkStatus::TempClosed {
+                let link = &network.links[i];
+                let new_status = link.update_status(&StatusInputs {
+                    setting: state.settings[i],
+                    status: state.statuses[i],
+                    flow: state.flows[i],
+                    head_upstream: state.heads[link.start_node],
+                    head_downstream: state.heads[link.end_node],
+                    elevation_upstream: network.nodes[link.start_node].elevation,
+                    elevation_downstream: network.nodes[link.end_node].elevation,
+                });
 
-            if let Some(status) = new_status {
-                if state.statuses[i] != LinkStatus::TempClosed
-                    && state.statuses[i] != LinkStatus::Xhead
-                {
-                    stats.status_changed = true;
+                if let Some(status) = new_status {
+                    if state.statuses[i] != LinkStatus::TempClosed
+                        && state.statuses[i] != LinkStatus::Xhead
+                    {
+                        stats.status_changed = true;
+                    }
+                    debug!(
+                        "<yellow>Status changed for link {} from {:?} to {:?}</>",
+                        link.id, state.statuses[i], status
+                    );
+                    state.statuses[i] = status;
                 }
-                debug!(
-                    "<yellow>Status changed for link {} from {:?} to {:?}</>",
-                    link.id, state.statuses[i], status
-                );
-                state.statuses[i] = status;
             }
 
             // update the sum of the flow changes and the sum of the flows
@@ -375,16 +402,11 @@ impl HydraulicSolver {
         state: &mut SolverState,
         stats: &mut IterationStatistics,
         damping_factor: f64,
+        emitters: &[usize],
     ) {
-        for (i, node) in network.nodes.iter().enumerate() {
-            // skip disabled nodes
-            if node.disabled {
-                continue;
-            }
-
-            if let NodeType::Junction(junction) = &node.node_type
-                && junction.emitter_coefficient > 0.0
-            {
+        for &i in emitters {
+            let node = &network.nodes[i];
+            if let NodeType::Junction(junction) = &node.node_type {
                 let dh = state.heads[i] - node.elevation;
                 let (g_inv, y) = junction
                     .emitter_coefficients(state.emitter_flows[i], network.options.emitter_exponent);
@@ -458,8 +480,9 @@ impl HydraulicSolver {
     }
 
     /// Update the links connected to tanks and gather flow balance into/out of tanks
-    fn update_tank_links(&self, network: &Network, state: &mut SolverState) {
-        for (tank_index, node) in network.nodes.iter().enumerate() {
+    fn update_tank_links(&self, network: &Network, state: &mut SolverState, tanks: &[usize]) {
+        for &tank_index in tanks {
+            let node = &network.nodes[tank_index];
             if let NodeType::Tank(tank) = &node.node_type {
                 state.demands[tank_index] = 0.0;
                 let fill_closed =
