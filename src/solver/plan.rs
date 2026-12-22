@@ -5,6 +5,7 @@
 use crate::model::link::PassiveLink;
 use crate::model::network::Network;
 use crate::model::node::NodeType;
+use crate::model::pipe::PipeLoss;
 use crate::solver::hydraulicsolver::HydraulicSolver;
 
 /// A pipe or throttle valve between unknown heads has exactly five scatter
@@ -12,7 +13,8 @@ use crate::solver::hydraulicsolver::HydraulicSolver;
 /// network objects on every Newton iteration. Larger indices use the general
 /// link path along with fixed-head connections and control valves.
 pub(super) struct InteriorLink {
-    pub loss: PassiveLink,
+    /// Absent if the coefficient is already evaluated in the pipe batch.
+    pub loss: Option<PassiveLink>,
     pub u: u32,
     pub v: u32,
     pub diag_u: u32,
@@ -30,7 +32,7 @@ impl InteriorLink {
         let link = &network.links[i];
         let index = &solver.csc_indices[i];
         Some(Self {
-            loss,
+            loss: Some(loss),
             u: solver.node_to_unknown[link.start_node]?.try_into().ok()?,
             v: solver.node_to_unknown[link.end_node]?.try_into().ok()?,
             diag_u: index.diag_u?.try_into().ok()?,
@@ -50,6 +52,7 @@ pub(super) struct Endpoints {
 
 pub(crate) struct SolvePlan {
     pub(super) interior: Vec<Option<InteriorLink>>,
+    pub(super) batched_pipes: Vec<(usize, PipeLoss)>,
     pub(super) endpoints: Vec<Endpoints>,
     pub(super) unknowns: Vec<usize>,
     pub(super) emitters: Vec<usize>,
@@ -60,6 +63,7 @@ impl SolvePlan {
     pub(crate) fn new(solver: &HydraulicSolver, network: &Network) -> Self {
         let viscosity = network.options.kinematic_viscosity();
         let mut interior = Vec::with_capacity(network.links.len());
+        let mut pipes = Vec::new();
         let mut endpoints = Vec::with_capacity(network.links.len());
         for (i, link) in network.links.iter().enumerate() {
             let start = link.start_node;
@@ -71,7 +75,17 @@ impl SolvePlan {
                 disabled: network.nodes[start].disabled || network.nodes[end].disabled,
                 passive: loss.is_some(),
             });
-            interior.push(loss.and_then(|loss| InteriorLink::new(solver, network, i, loss)));
+            let mut prepared = loss.and_then(|loss| InteriorLink::new(solver, network, i, loss));
+            // Very small networks rarely fill even one batch per regime.
+            if network.links.len() >= 16
+                && let Some(p) = &mut prepared
+                && let Some(PassiveLink::Pipe(pipe)) = p.loss
+                && pipe.supports_batch()
+            {
+                pipes.push((i, pipe));
+                p.loss = None;
+            }
+            interior.push(prepared);
         }
 
         let mut unknowns = Vec::with_capacity(solver.sparsity_pattern.nrows());
@@ -92,6 +106,7 @@ impl SolvePlan {
         Self {
             interior,
             endpoints,
+            batched_pipes: pipes,
             unknowns,
             emitters,
             tanks,
