@@ -33,57 +33,11 @@ const H_EXPONENT: f64 = 1.852; // Hazen-Williams exponent
 impl LinkTrait for Pipe {
     #[inline]
     fn coefficients(&self, inputs: &CoefficientInputs) -> LinkCoefficients {
-        let CoefficientInputs {
-            q,
-            resistance: r,
-            status,
-            viscosity,
-            ..
-        } = *inputs;
-        // for closed pipes use headloss formula hloss = BIG_VALUE * q
-        if status == LinkStatus::Closed || status == LinkStatus::TempClosed {
-            return LinkCoefficients::simple(1.0 / BIG_VALUE, q);
-        }
-
-        if self.headloss_formula == HeadlossFormula::DarcyWeisbach {
-            let (mut g_inv, mut y) = self.dw_coefficients(q, r, viscosity);
-            if self.check_valve {
-                // add continuous check-valve barrier to prevent negative flows
-                (g_inv, y) = Pipe::add_cv_head_loss(q, g_inv, y);
-            }
-            return LinkCoefficients::simple(g_inv, y);
-        }
-
-        // take the absolute value of the flow
-        let q_abs = q.abs();
-        // minor loss coefficient
-        let ml = self.minor_loss;
-        // hydraulic exponent factor
-        let n = H_EXPONENT;
-
-        // Friction head loss gradient
-        let mut hgrad = n * r * q_abs.powf(n - 1.0);
-        // use linear function for very small gradient
-        let mut hloss = if hgrad < RQ_TOL {
-            hgrad = RQ_TOL;
-            hgrad * q_abs
-        } else {
-            hgrad * q_abs / n
-        };
-
-        // contribution of minor losses
-        if ml > 0.0 {
-            hloss += ml * q_abs.powi(2);
-            hgrad += 2.0 * ml * q_abs;
-        }
-        // adjust the headloss to the sign of the flow
-        hloss *= q.signum();
-
-        let mut g_inv = 1.0 / hgrad;
-        let mut y = hloss / hgrad;
-        if self.check_valve {
-            (g_inv, y) = Pipe::add_cv_head_loss(q, g_inv, y);
-        }
+        let (g_inv, y) = PipeLoss::new(self, inputs.viscosity).coefficients(
+            inputs.q,
+            inputs.resistance,
+            inputs.status,
+        );
         LinkCoefficients::simple(g_inv, y)
     }
 
@@ -119,7 +73,84 @@ impl LinkTrait for Pipe {
     }
 }
 
-impl Pipe {
+/// Flow-independent parameters for the hydraulic iteration. In particular,
+/// the Darcy-Weisbach roughness term is shared by transitional and turbulent flows.
+#[derive(Clone, Copy)]
+pub(crate) struct PipeLoss {
+    headloss_formula: HeadlossFormula,
+    check_valve: bool,
+    minor_loss: f64,
+    scaled_roughness: f64,
+    viscosity_diameter: f64,
+}
+
+impl PipeLoss {
+    #[inline]
+    pub(crate) fn new(pipe: &Pipe, viscosity: f64) -> Self {
+        Self {
+            headloss_formula: pipe.headloss_formula,
+            check_valve: pipe.check_valve,
+            minor_loss: pipe.minor_loss,
+            scaled_roughness: if pipe.headloss_formula == HeadlossFormula::DarcyWeisbach {
+                (pipe.roughness / 1000.0) / pipe.diameter / 3.7
+            } else {
+                0.0
+            },
+            viscosity_diameter: viscosity * pipe.diameter,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn coefficients(&self, q: Cfs, r: f64, status: LinkStatus) -> (f64, f64) {
+        // for closed pipes use headloss formula hloss = BIG_VALUE * q
+        if status == LinkStatus::Closed || status == LinkStatus::TempClosed {
+            return (1.0 / BIG_VALUE, q);
+        }
+
+        let (g_inv, y) = if self.headloss_formula == HeadlossFormula::DarcyWeisbach {
+            self.dw_coefficients(q, r)
+        } else {
+            self.hw_coefficients(q, r)
+        };
+
+        if self.check_valve {
+            Self::add_cv_head_loss(q, g_inv, y)
+        } else {
+            (g_inv, y)
+        }
+    }
+
+    /// Calculate the coefficients for the Hazen-Williams headloss formula.
+    #[inline]
+    fn hw_coefficients(&self, q: Cfs, r: f64) -> (f64, f64) {
+        // take the absolute value of the flow
+        let q_abs = q.abs();
+        // minor loss coefficient
+        let ml = self.minor_loss;
+        // hydraulic exponent factor
+        let n = H_EXPONENT;
+
+        // Friction head loss gradient
+        let mut hgrad = n * r * q_abs.powf(n - 1.0);
+        // use linear function for very small gradient
+        let mut hloss = if hgrad < RQ_TOL {
+            hgrad = RQ_TOL;
+            hgrad * q_abs
+        } else {
+            hgrad * q_abs / n
+        };
+
+        // contribution of minor losses
+        if ml > 0.0 {
+            hloss += ml * q_abs.powi(2);
+            hgrad += 2.0 * ml * q_abs;
+        }
+        // adjust the headloss to the sign of the flow
+        hloss *= q.signum();
+
+        (1.0 / hgrad, hloss / hgrad)
+    }
+
     /// Continuous check-valve barrier added on top of normal pipe head loss preventing reverse flow, replaces valve checks in EPANET2.3
     #[inline]
     fn add_cv_head_loss(q: Cfs, g_inv: f64, y: f64) -> (f64, f64) {
@@ -134,11 +165,11 @@ impl Pipe {
     }
 
     /// Calculate the coefficients for the Darcy Weisbach headloss formula
-    fn dw_coefficients(&self, q: f64, r: f64, viscosity: f64) -> (f64, f64) {
+    #[inline]
+    fn dw_coefficients(&self, q: f64, r: f64) -> (f64, f64) {
         let q_abs = q.abs();
         let ml = self.minor_loss;
-        let e = (self.roughness / 1000.0) / self.diameter; // relative roughness (use mf to ft)
-        let s = viscosity * self.diameter; // kinematic viscosity * diameter
+        let s = self.viscosity_diameter;
         // Laminar flow (Re <= 2000)
         // use Hagen-Poiseuille formula
         if q_abs <= A2 * s {
@@ -149,7 +180,7 @@ impl Pipe {
             (1.0 / hgrad, hloss / hgrad)
         } else {
             // Turbulent flow (Re > 2000)
-            let (f, dfdq) = self.dw_friction_factor(q_abs, e, s);
+            let (f, dfdq) = self.dw_friction_factor(q_abs, s);
 
             let r1 = f * r + ml;
             let hloss = r1 * q_abs * q;
@@ -161,14 +192,14 @@ impl Pipe {
 
     #[inline(always)]
     // Calculate the Darcy Weisbach friction factor and its derivative
-    fn dw_friction_factor(&self, q: f64, e: f64, s: f64) -> (f64, f64) {
+    fn dw_friction_factor(&self, q: f64, s: f64) -> (f64, f64) {
         let w = q / s;
         // Re >= 4000, use Swamee & Jain approximation
 
         if w >= A1 {
             // let y1 = A8 / w.powf(0.9);
             let y1 = A8 / fastapprox::fast::pow(w as f32, 0.9) as f64;
-            let y2 = e / 3.7 + y1;
+            let y2 = self.scaled_roughness + y1;
             // let y3 = A9 * y2.ln();
             let y3 = A9 * fastapprox::fast::ln(y2 as f32) as f64;
             let f = 1.0 / y3.powi(2);
@@ -178,7 +209,7 @@ impl Pipe {
 
         // Use interpolating polynomials by E. Dunlop for transition flow (2000 < Re < 4000)
         } else {
-            let y2 = e / 3.7 + AB;
+            let y2 = self.scaled_roughness + AB;
             // let y3 = A9 * y2.ln();
             let y3 = A9 * fastapprox::fast::ln(y2 as f32) as f64;
             let fa = 1.0 / (y3 * y3);

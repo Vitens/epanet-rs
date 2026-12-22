@@ -85,62 +85,19 @@ impl SolverState {
     }
 
     /// Applies demand and head patterns to the state at the given time.
-    /// TODO: Add support for multiple patterns
     pub fn apply_patterns(&mut self, network: &Network, time: usize) {
-        let time_options = &network.options.time_options;
-        let pattern_time = time_options.pattern_start + time;
-        let pattern_index = pattern_time / time_options.pattern_timestep;
+        PatternPlan::new(network).apply(self, network, time);
+    }
 
-        for (i, node) in network.nodes.iter().enumerate() {
-            let NodeType::Reservoir(reservoir) = &node.node_type else {
-                continue;
-            };
-            let Some(pat_idx) = reservoir.head_pattern_index else {
-                continue;
-            };
-            let pattern = &network.patterns[pat_idx];
-            self.heads[i] =
-                node.elevation * pattern.multipliers[pattern_index % pattern.multipliers.len()];
-        }
-
-        let default_pattern_idx = network
-            .options
-            .pattern
-            .as_ref()
-            .or(Some(&Box::from("1")))
-            .and_then(|id| network.pattern_map.get(id).copied());
-
-        self.demands = network
-            .nodes
-            .iter()
-            .map(|n| {
-                // don't take into account disabled nodes
-                if n.disabled {
-                    return 0.0;
-                }
-
-                let NodeType::Junction(junction) = &n.node_type else {
-                    return 0.0;
-                };
-                // loop over all demand categories to calculate the total demand
-                let mut total_demand = 0.0;
-                for demand in junction.demands.iter() {
-                    let pat_idx = demand.pattern_index.or(default_pattern_idx);
-                    let pattern = pat_idx.map(|idx| &network.patterns[idx]);
-                    let multiplier = match pattern {
-                        Some(p) => p.multipliers[pattern_index % p.multipliers.len()],
-                        None => 1.0,
-                    };
-                    total_demand +=
-                        demand.basedemand * multiplier * network.options.demand_multiplier
-                }
-                total_demand
-            })
-            .collect::<Vec<Cfs>>();
-
-        if network.options.demand_model == DemandModel::PDA {
-            self.demand_flows = self.demands.clone();
-        }
+    /// Restore the starting state before applying the next set of patterns.
+    /// Patterns overwrite demands and PDA flows. Resistances and versions
+    /// stay fixed for the duration of a simulation.
+    pub(crate) fn reset_for_patterns(&mut self, initial: &Self) {
+        self.flows.copy_from_slice(&initial.flows);
+        self.heads.copy_from_slice(&initial.heads);
+        self.emitter_flows.copy_from_slice(&initial.emitter_flows);
+        self.statuses.copy_from_slice(&initial.statuses);
+        self.settings.copy_from_slice(&initial.settings);
     }
 
     /// Applies controls to the state at the given time.
@@ -231,5 +188,62 @@ impl SolverState {
         network.updated_links.clear();
 
         self.properties_version = network.properties_version;
+    }
+}
+
+/// Flatten demand categories once per simulation. Preserve category order
+/// within a junction so the floating-point sum is identical at every step.
+pub(crate) struct PatternPlan {
+    demands: Vec<(usize, Cfs, Option<usize>)>,
+    reservoirs: Vec<(usize, f64, usize)>,
+}
+
+impl PatternPlan {
+    pub(crate) fn new(network: &Network) -> Self {
+        let default = network
+            .pattern_map
+            .get(network.options.pattern.as_deref().unwrap_or("1"))
+            .copied();
+        let mut demands = Vec::with_capacity(network.nodes.len());
+        let mut reservoirs = Vec::new();
+        for (i, node) in network.nodes.iter().enumerate() {
+            match &node.node_type {
+                NodeType::Reservoir(reservoir) => {
+                    if let Some(index) = reservoir.head_pattern_index {
+                        reservoirs.push((i, node.elevation, index));
+                    }
+                }
+                NodeType::Junction(junction) if !node.disabled => {
+                    for demand in &junction.demands {
+                        demands.push((i, demand.basedemand, demand.pattern_index.or(default)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            demands,
+            reservoirs,
+        }
+    }
+
+    pub(crate) fn apply(&self, state: &mut SolverState, network: &Network, time: usize) {
+        let options = &network.options;
+        let times = &options.time_options;
+        let period = (times.pattern_start + time) / times.pattern_timestep;
+        let multiplier = |index: usize| {
+            let values = &network.patterns[index].multipliers;
+            values[period % values.len()]
+        };
+        for &(i, elevation, index) in &self.reservoirs {
+            state.heads[i] = elevation * multiplier(index);
+        }
+        state.demands.fill(0.0);
+        for &(i, base, pattern) in &self.demands {
+            state.demands[i] += base * pattern.map_or(1.0, multiplier) * options.demand_multiplier;
+        }
+        if options.demand_model == DemandModel::PDA {
+            state.demand_flows.copy_from_slice(&state.demands);
+        }
     }
 }
