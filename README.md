@@ -51,7 +51,9 @@ epanet-rs convert <network_file.inp> output.msgpack
 epanet-rs validate <network_file.inp>
 ```
 
-Release builds automatically group Darcy–Weisbach pipes by flow regime so the compiler can evaluate their coefficients with SIMD. The solver still assembles the matrix in the original link order.
+Release builds automatically group Darcy–Weisbach pipes by flow regime so the compiler can evaluate their coefficients with SIMD.
+
+On eligible demand-driven networks, extended-period simulations automatically [reduce the hydraulic matrix](benchmarks/reduction.md) by removing dead ends and combining paths through degree-two junctions. The solver reconstructs all node heads and updates every original link. Changing the order of the calculations can introduce small floating-point differences.
 
 With `--parallel`, eligible demand-driven networks with pipes and throttle valves can also solve two independent reports together. Each report retains its own damping and convergence checks. The solver handles unpaired reports and pivot recovery individually.
 

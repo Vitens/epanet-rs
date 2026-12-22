@@ -1,4 +1,4 @@
-//! Condense demand-driven trees for one hydraulic iteration.
+//! Condense demand-driven trees and series paths for one hydraulic iteration.
 //! Only the linearized system is reduced. All physical links still use their
 //! own head loss law, and the full-network Newton convergence test is unchanged.
 
@@ -22,11 +22,17 @@ struct Branch {
     sign: f64,
 }
 
-// Each retained link contributes to the smaller system in its original orientation.
+// Path segments are contiguous, oriented from path.start to path.end.
+struct Segment {
+    link: usize,
+    end: usize,
+    sign: f64,
+}
+
 struct Path {
     start: usize,
     end: usize,
-    link: usize,
+    last: usize, // inclusive index in segments
     // Each unknown endpoint has a row and a diagonal position in the
     // reduced matrix. Reservoirs contribute only to the right-hand side.
     u: Option<(usize, usize)>,
@@ -37,6 +43,7 @@ struct Path {
 pub(super) struct Reduction {
     branches: Vec<Branch>,
     paths: Vec<Path>,
+    segments: Vec<Segment>,
     core: Vec<usize>,
     unbatched: Vec<(usize, PassiveLink)>,
     solver: Option<LinearSolver>,
@@ -48,6 +55,7 @@ pub(super) struct Workspace<T> {
     withdrawals: Vec<T>,
     values: Vec<T>,
     rhs: Vec<T>,
+    prefix: Vec<[T; 2]>,
 }
 
 impl Reduction {
@@ -77,7 +85,8 @@ impl Reduction {
             return None;
         }
         let mut degree = vec![0usize; n];
-        // At degree one the XOR identifies the remaining link.
+        // At degree one the XOR identifies the remaining link. At degree two
+        // XORing with the incoming link gives the other one, even for parallels.
         let mut incident = vec![0usize; n];
         let mut unbatched = Vec::new();
         let viscosity = network.options.kinematic_viscosity();
@@ -91,7 +100,7 @@ impl Reduction {
             for node in [e.start, e.end] {
                 degree[node] += 1;
                 incident[node] ^= i;
-                // Keep both endpoints of the artificial high resistance.
+                // Avoid long paths through the artificial high resistance.
                 if matches!(
                     state.statuses[i],
                     LinkStatus::Closed | LinkStatus::FixedClosed
@@ -134,30 +143,59 @@ impl Reduction {
         let mut index = vec![None; n];
         let mut core = Vec::new();
         for &node in &plan.unknowns {
-            if keep[node] || degree[node] > 0 {
+            if keep[node] || degree[node] > 2 {
+                keep[node] = true;
                 index[node] = Some(core.len());
                 core.push(node);
             }
         }
-        // Keep the full solve if pruning would save less than a quarter of the rows.
-        if branches.len() * 4 < plan.unknowns.len()
-            || branches.len() + core.len() != plan.unknowns.len()
-        {
+        // Keep the full solve if condensation would save less than half the rows.
+        if core.len() * 2 > plan.unknowns.len() {
             return None;
         }
+        // Each unvisited link at a retained endpoint starts a maximal path.
         let mut paths = Vec::new();
+        let mut segments = Vec::new();
         for (i, e) in plan.endpoints.iter().enumerate() {
-            if used[i] {
+            if used[i] || (!keep[e.start] && !keep[e.end]) {
                 continue;
             }
+            let start = if keep[e.start] { e.start } else { e.end };
+            let mut node = start;
+            let mut link = i;
+            loop {
+                if used[link] {
+                    return None;
+                }
+                used[link] = true;
+                let edge = &plan.endpoints[link];
+                let (end, sign) = if edge.start == node {
+                    (edge.end, 1.)
+                } else {
+                    (edge.start, -1.)
+                };
+                segments.push(Segment { link, end, sign });
+                if keep[end] {
+                    break;
+                }
+                node = end;
+                link ^= incident[node];
+            }
+            let last = segments.len() - 1;
             paths.push(Path {
-                start: e.start,
-                end: e.end,
-                link: i,
+                start,
+                end: segments[last].end,
+                last,
                 u: None,
                 v: None,
                 off: None,
             });
+        }
+        // Unvisited cycles have no reservoir or anchored junction.
+        if used.contains(&false)
+            || branches.len() + segments.len() - paths.len() + core.len() != plan.unknowns.len()
+        {
+            return None;
         }
         if !Self::connected(&paths, &index, core.len()) {
             return None;
@@ -181,7 +219,7 @@ impl Reduction {
             }
         }
         let solver = if core.is_empty() {
-            None // Pure trees need no factorization.
+            None // Pure trees or paths between reservoirs need no factorization.
         } else {
             let solver = LinearSolver::new(&pattern).ok()?;
             if !solver.simplicial() {
@@ -190,14 +228,16 @@ impl Reduction {
             Some(solver)
         };
         log::debug!(
-            "reduction {} branches, {} retained, {} paths",
+            "reduction {} branches, {} internal, {} retained, {} paths",
             branches.len(),
+            segments.len() - paths.len(),
             core.len(),
             paths.len()
         );
         Some(Self {
             branches,
             paths,
+            segments,
             core,
             unbatched,
             solver,
@@ -239,6 +279,7 @@ impl Reduction {
             withdrawals: vec![T::default(); n],
             values: vec![T::default(); self.nnz],
             rhs: vec![T::default(); self.core.len()],
+            prefix: vec![[T::default(); 2]; self.segments.len()],
         });
         for (i, d) in w.withdrawals.iter_mut().enumerate() {
             *d = demand(i);
@@ -250,7 +291,7 @@ impl Reduction {
         w
     }
 
-    /// Re-evaluate the original constitutive laws for every link, including the eliminated branches.
+    /// Re-evaluate the original constitutive laws before condensing any paths.
     pub(super) fn coefficients<T: Lanes, const N: usize>(
         &self,
         plan: &SolvePlan,
@@ -302,10 +343,37 @@ impl Reduction {
             *rhs = T::default() - w.withdrawals[node];
         }
         w.values.fill(T::default());
+        let mut begin = 0;
         for path in &self.paths {
-            let i = path.link;
-            let conductance = g[i];
-            let offset = flows[i] - y[i];
+            // Q is the flow entering a path, d the interior demand so far.
+            // Each segment drops (Q - d - sign*(q-y))/g. For each prefix
+            // store r and s so that the cumulative drop is Q*r - s.
+            let mut r = T::default();
+            let mut s = T::default();
+            let mut d = T::default();
+            for k in begin..=path.last {
+                let step = &self.segments[k];
+                let i = step.link;
+                let res = g[i].recip();
+                r += res;
+                s += (d + T::from(step.sign) * (flows[i] - y[i])) * res;
+                w.prefix[k] = [r, s];
+                if k != path.last {
+                    d += w.withdrawals[step.end];
+                }
+            }
+
+            begin = path.last + 1;
+            // Q = (H_start - H_end + s)/r. The downstream endpoint receives
+            // Q - d. A path returning to its start only adds its demand.
+            let conductance = r.recip();
+            let offset = s * conductance;
+            if let Some((v, _)) = path.v {
+                w.rhs[v] -= d;
+            }
+            if path.start == path.end {
+                continue;
+            }
             if let Some((u, diag)) = path.u {
                 w.values[diag] += conductance;
                 w.rhs[u] -= offset;
@@ -331,9 +399,20 @@ impl Reduction {
         {
             return false;
         }
-        // Recover retained heads before descending into the attached trees.
+        // Recover path interiors before descending into the attached trees.
         for (&node, &h) in self.core.iter().zip(&w.rhs) {
             heads[node] = h;
+        }
+        let mut begin = 0;
+        for path in &self.paths {
+            let [r, s] = w.prefix[path.last];
+            let h = heads[path.start];
+            let q = (h - heads[path.end] + s) * r.recip();
+            for k in begin..path.last {
+                let [r, s] = w.prefix[k];
+                heads[self.segments[k].end] = h + (s - q * r);
+            }
+            begin = path.last + 1;
         }
         for b in self.branches.iter().rev() {
             let i = b.link;
