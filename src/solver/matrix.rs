@@ -59,7 +59,7 @@ pub fn build_sparsity_pattern(
     lower_pattern(n_unknowns, edges)
 }
 
-fn lower_pattern(
+pub(super) fn lower_pattern(
     n_unknowns: usize,
     edges: impl Iterator<Item = (usize, usize)> + Clone,
 ) -> SymbolicSparseColMat<usize> {

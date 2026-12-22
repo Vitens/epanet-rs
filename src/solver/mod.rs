@@ -15,5 +15,6 @@ mod linear;
 pub mod matrix;
 pub(crate) mod paired;
 pub(crate) mod plan;
+mod reduction;
 pub mod result;
 pub mod state;

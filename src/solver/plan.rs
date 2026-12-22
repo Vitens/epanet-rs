@@ -51,6 +51,7 @@ pub(super) struct Endpoints {
 }
 
 pub(crate) struct SolvePlan {
+    pub(super) reduction: Option<Box<super::reduction::Reduction>>,
     pub(super) interior: Vec<Option<InteriorLink>>,
     pub(super) batched_pipes: Vec<(usize, PipeLoss)>,
     pub(super) endpoints: Vec<Endpoints>,
@@ -60,6 +61,20 @@ pub(crate) struct SolvePlan {
 }
 
 impl SolvePlan {
+    pub(crate) fn for_simulation(
+        solver: &HydraulicSolver,
+        network: &Network,
+        state: &super::state::SolverState,
+    ) -> Self {
+        let mut plan = Self::new(solver, network);
+        let times = &network.options.time_options;
+        // Only amortize a second symbolic analysis over extended runs.
+        if times.duration >= times.report_timestep && plan.unknowns.len() >= 256 {
+            plan.reduction = super::reduction::Reduction::new(network, &plan, state).map(Box::new);
+        }
+        plan
+    }
+
     pub(crate) fn new(solver: &HydraulicSolver, network: &Network) -> Self {
         let viscosity = network.options.kinematic_viscosity();
         let mut interior = Vec::with_capacity(network.links.len());
@@ -104,6 +119,7 @@ impl SolvePlan {
             }
         }
         Self {
+            reduction: None,
             interior,
             endpoints,
             batched_pipes: pipes,

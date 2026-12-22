@@ -114,6 +114,7 @@ pub struct HydraulicSolver {
 /// Mutable numerical storage, private to one worker. The solver and the
 /// simulation plan are shared read-only between independent time steps.
 pub(crate) struct SolveScratch {
+    reduced: Option<super::reduction::Workspace<f64>>,
     values: Vec<f64>,
     rhs: Vec<f64>,
     link_coefficients: ResistanceCoefficients,
@@ -189,6 +190,7 @@ impl HydraulicSolver {
 
     pub(crate) fn scratch(&self) -> SolveScratch {
         SolveScratch {
+            reduced: None,
             values: vec![0.0; self.sparsity_pattern.compute_nnz()],
             rhs: vec![0.0; self.sparsity_pattern.nrows()],
             link_coefficients: ResistanceCoefficients::new(self.csc_indices.len()),
@@ -272,6 +274,7 @@ impl HydraulicSolver {
         shared_start: Option<&SharedStart>,
     ) -> Result<(), SolverError> {
         let SolveScratch {
+            reduced,
             values,
             rhs,
             link_coefficients,
@@ -286,8 +289,22 @@ impl HydraulicSolver {
         // damp when the relative change starts increasing (limit cycles).
         let mut damping = Damping::new();
 
+        let mut reduction = plan.reduction.as_ref().map(|r| {
+            let work = r.prepare(reduced, state.demands.len(), |i| state.demands[i]);
+            (r, work)
+        });
         'gga: for iteration in 1..=network.options.max_trials {
-            let coefficients = if let Some(start) = shared_start.filter(|_| iteration == 1) {
+            let start = shared_start.filter(|_| iteration == 1);
+            let solved = start.is_none()
+                && !has_grounded_nodes
+                && reduction.as_mut().is_some_and(|(r, w)| {
+                    let ResistanceCoefficients { g_inv, y } = link_coefficients;
+                    r.coefficients::<f64, 1>(plan, state, &state.flows, g_inv, y);
+                    r.solve(w, &mut state.heads, &state.flows, g_inv, y)
+                });
+            let coefficients = if solved {
+                &*link_coefficients
+            } else if let Some(start) = start {
                 self.solve_shared_start(start, plan, state, rhs, linear);
                 &start.coefficients
             } else {
@@ -341,8 +358,10 @@ impl HydraulicSolver {
                 &*link_coefficients
             };
 
-            for (&node, &head) in plan.unknowns.iter().zip(rhs.iter()) {
-                state.heads[node] = head;
+            if !solved {
+                for (&node, &head) in plan.unknowns.iter().zip(rhs.iter()) {
+                    state.heads[node] = head;
+                }
             }
 
             let damping_factor = damping.factor;

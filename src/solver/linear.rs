@@ -5,7 +5,9 @@
 //! record those visits once. Numerical solves then only touch the coefficients,
 //! a dense work column and the factor. Supernodal systems stay with faer.
 
-use super::lanes::{Lanes, Pair};
+use super::lanes::Lanes;
+#[cfg(test)]
+use super::lanes::Pair;
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::cholesky::llt::factor::LltError::NonPositivePivot;
 use faer::sparse::linalg::LltError;
@@ -141,11 +143,15 @@ impl LinearSolver {
         y
     }
 
-    pub(super) fn solve_pair(
+    pub(super) fn simplicial(&self) -> bool {
+        matches!(self.plan, Plan::Simplicial(_))
+    }
+
+    pub(super) fn solve_simplicial<T: Lanes>(
         &self,
-        values: &[Pair],
-        rhs: &mut [Pair],
-        scratch: &mut LinearScratch<Pair>,
+        values: &[T],
+        rhs: &mut [T],
+        scratch: &mut LinearScratch<T>,
     ) -> Result<(), LltError> {
         let Plan::Simplicial(plan) = &self.plan else {
             unreachable!()
@@ -163,11 +169,7 @@ impl LinearSolver {
         scratch: &mut LinearScratch,
     ) -> Result<(), LltError> {
         match &self.plan {
-            Plan::Simplicial(plan) => {
-                let perm = self.permutation();
-                plan.factorize_and_forward_solve(values, rhs, perm, scratch)?;
-                plan.backward_solve(&scratch.factor, rhs, perm, &mut scratch.x);
-            }
+            Plan::Simplicial(_) => self.solve_simplicial(values, rhs, scratch)?,
             Plan::General(pattern) => {
                 let par = faer::get_global_parallelism();
                 let stack = MemStack::new(&mut scratch.buffer);
@@ -433,14 +435,14 @@ mod tests {
             let good = values[pivot].0[lane];
             values[pivot].0[lane] = -1.0;
             assert!(matches!(
-                solver.solve_pair(&values, &mut b.clone(), &mut scratch),
+                solver.solve_simplicial(&values, &mut b.clone(), &mut scratch),
                 Err(LltError::Numeric(NonPositivePivot { index })) if index == n
             ));
             values[pivot].0[lane] = good;
         }
         let mut actual = b.clone();
         solver
-            .solve_pair(&values, &mut actual, &mut scratch)
+            .solve_simplicial(&values, &mut actual, &mut scratch)
             .unwrap();
         for lane in 0..2 {
             let matrix: Vec<_> = values.iter().map(|v| v.0[lane]).collect();

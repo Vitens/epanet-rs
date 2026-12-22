@@ -179,7 +179,7 @@ impl Simulation {
         // Network properties cannot change during a run. Reuse the same
         // assembly indices, geometry and pattern references for every step.
         let network = &self.network;
-        let plan = SolvePlan::new(solver, network);
+        let plan = SolvePlan::for_simulation(solver, network, state);
         let patterns = PatternPlan::new(network);
         let times = &network.options.time_options;
         let report_steps = times.duration / times.report_timestep + 1;

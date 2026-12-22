@@ -14,11 +14,27 @@ pub(super) trait Lanes:
     + AddAssign
     + SubAssign
 {
+    fn lane(self, i: usize) -> f64;
+    fn set(&mut self, i: usize, v: f64);
+    fn recip(self) -> Self;
+    fn valid_conductance(self) -> bool;
     fn positive(self) -> bool;
     fn inv_sqrt(self) -> Self;
 }
 
 impl Lanes for f64 {
+    fn valid_conductance(self) -> bool {
+        (self >= f64::MIN_POSITIVE) & self.is_finite()
+    }
+    fn lane(self, _: usize) -> f64 {
+        self
+    }
+    fn set(&mut self, _: usize, v: f64) {
+        *self = v
+    }
+    fn recip(self) -> Self {
+        f64::recip(self)
+    }
     #[inline]
     fn positive(self) -> bool {
         self > 0.0
@@ -73,6 +89,18 @@ impl SubAssign for Pair {
     }
 }
 impl Lanes for Pair {
+    fn valid_conductance(self) -> bool {
+        self.0[0].valid_conductance() & self.0[1].valid_conductance()
+    }
+    fn lane(self, i: usize) -> f64 {
+        self.0[i]
+    }
+    fn set(&mut self, i: usize, v: f64) {
+        self.0[i] = v
+    }
+    fn recip(self) -> Self {
+        Self(self.0.map(f64::recip))
+    }
     #[inline]
     fn positive(self) -> bool {
         (self.0[0] > 0.0) & (self.0[1] > 0.0)

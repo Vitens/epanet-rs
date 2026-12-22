@@ -10,6 +10,7 @@ use crate::model::network::Network;
 use rayon::prelude::*;
 
 struct PairScratch {
+    reduced: Option<super::reduction::Workspace<Pair>>,
     flows: Vec<Pair>,
     heads: Vec<Pair>,
     values: Vec<Pair>,
@@ -23,6 +24,7 @@ impl PairScratch {
     fn new(solver: &HydraulicSolver) -> Self {
         let n = solver.csc_indices.len();
         Self {
+            reduced: None,
             flows: vec![Pair::default(); n],
             heads: vec![Pair::default(); solver.node_to_unknown.len()],
             values: vec![Pair::default(); solver.sparsity_pattern.compute_nnz()],
@@ -102,45 +104,37 @@ impl PairedReports<'_> {
             *q = Pair::from(initial);
         }
 
+        if let Some(r) = &self.plan.reduction {
+            r.prepare(&mut scratch.reduced, scratch.heads.len(), |i| {
+                Pair([demands[0][i], demands[1][i]])
+            });
+        }
         for iteration in 1..=options.max_trials {
             let first_iteration = iteration == 1;
-            scratch.rhs.fill(Pair::default());
-            if first_iteration {
-                for (i, link) in self.plan.endpoints.iter().enumerate() {
-                    let g = Pair::from(self.start.coefficients.g_inv[i]);
-                    let y = Pair::from(self.start.coefficients.y[i]);
-                    link.add_rhs(
-                        &mut scratch.rhs,
-                        &self.solver.node_to_unknown,
-                        &scratch.heads,
-                        scratch.flows[i] - y,
-                        g,
-                    );
-                }
-            } else {
-                self.assemble(scratch);
-            }
-            for (row, &i) in scratch.rhs.iter_mut().zip(&self.plan.unknowns) {
-                *row -= Pair([demands[0][i], demands[1][i]]);
-            }
-            if first_iteration {
-                self.solver.symbolic_llt.solve_factored(
-                    &self.start.factor,
-                    &mut scratch.rhs,
-                    &mut scratch.linear,
-                );
-            } else if self
-                .solver
-                .symbolic_llt
-                .solve_pair(&scratch.values, &mut scratch.rhs, &mut scratch.linear)
-                .is_err()
+            // Keep the shared first factorization. The reduced matrix applies
+            // once the two reports need independent Jacobians.
+            if !first_iteration
+                && let (Some(r), Some(w)) = (&self.plan.reduction, &mut scratch.reduced)
             {
+                r.coefficients::<Pair, 2>(
+                    self.plan,
+                    self.initial,
+                    &scratch.flows,
+                    &mut scratch.g_inv,
+                    &mut scratch.y,
+                );
+                if !r.solve(
+                    w,
+                    &mut scratch.heads,
+                    &scratch.flows,
+                    &scratch.g_inv,
+                    &scratch.y,
+                ) {
+                    return false;
+                }
+            } else if !self.solve_full(scratch, demands, first_iteration) {
                 return false;
             }
-            for (&node, &h) in self.plan.unknowns.iter().zip(&scratch.rhs) {
-                scratch.heads[node] = h;
-            }
-
             let omega = Pair([damping[0].factor, damping[1].factor]);
             let stats = if first_iteration {
                 self.update::<true>(scratch, omega)
@@ -178,6 +172,51 @@ impl PairedReports<'_> {
             }
         }
         false
+    }
+
+    fn solve_full(
+        &self,
+        scratch: &mut PairScratch,
+        demands: &[Vec<f64>],
+        first_iteration: bool,
+    ) -> bool {
+        scratch.rhs.fill(Pair::default());
+        if first_iteration {
+            for (i, link) in self.plan.endpoints.iter().enumerate() {
+                let g = Pair::from(self.start.coefficients.g_inv[i]);
+                let y = Pair::from(self.start.coefficients.y[i]);
+                link.add_rhs(
+                    &mut scratch.rhs,
+                    &self.solver.node_to_unknown,
+                    &scratch.heads,
+                    scratch.flows[i] - y,
+                    g,
+                );
+            }
+        } else {
+            self.assemble(scratch);
+        }
+        for (row, &i) in scratch.rhs.iter_mut().zip(&self.plan.unknowns) {
+            *row -= Pair([demands[0][i], demands[1][i]]);
+        }
+        if first_iteration {
+            self.solver.symbolic_llt.solve_factored(
+                &self.start.factor,
+                &mut scratch.rhs,
+                &mut scratch.linear,
+            );
+        } else if self
+            .solver
+            .symbolic_llt
+            .solve_simplicial(&scratch.values, &mut scratch.rhs, &mut scratch.linear)
+            .is_err()
+        {
+            return false;
+        }
+        for (&node, &h) in self.plan.unknowns.iter().zip(&scratch.rhs) {
+            scratch.heads[node] = h;
+        }
+        true
     }
 
     fn assemble(&self, s: &mut PairScratch) {
