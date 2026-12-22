@@ -867,6 +867,16 @@ impl Network {
                 }
                 // Otherwise it's likely "Pressure Exponent" or similar - ignore
             }
+            "VISCOSITY" => {
+                let viscosity = value.parse_field::<f64>("viscosity")?;
+                if viscosity <= 0.0 {
+                    return Err(InputError::new(format!(
+                        "Invalid viscosity: {} (must be greater than 0)",
+                        value
+                    )));
+                }
+                self.options.viscosity = viscosity;
+            }
             "TRIALS" => {
                 self.options.max_trials = value.parse_field::<usize>("trials")?;
             }

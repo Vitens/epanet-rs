@@ -1,5 +1,6 @@
 //! `SimulationOptions`: headloss formula, demand model, time options, tolerances and units.
 
+use crate::constants::{MperFT, VISCOSITY};
 use crate::model::units::{FlowUnits, PressureUnits, UnitSystem};
 use serde::{Deserialize, Serialize};
 
@@ -137,6 +138,21 @@ impl SimulationOptions {
 
 // unit conversion methods for simulationoptions
 impl SimulationOptions {
+    /// Kinematic viscosity in ft²/s, derived from the `Viscosity` option like EPANET 2.3:
+    /// a value above 1e-3 is a multiplier on the viscosity of water at 20 °C, otherwise it is
+    /// an absolute kinematic viscosity in user units (ft²/s for US, m²/s for SI).
+    pub fn kinematic_viscosity(&self) -> f64 {
+        if self.viscosity > 1e-3 {
+            self.viscosity * VISCOSITY
+        } else {
+            let ucf = match self.unit_system {
+                UnitSystem::US => 1.0,
+                UnitSystem::SI => MperFT * MperFT,
+            };
+            self.viscosity / ucf
+        }
+    }
+
     pub fn convert_to_standard(&mut self) {
         self.minimum_pressure /= self.pressure_units.per_feet();
         self.required_pressure /= self.pressure_units.per_feet();
@@ -144,5 +160,45 @@ impl SimulationOptions {
     pub fn convert_from_standard(&mut self) {
         self.minimum_pressure *= self.pressure_units.per_feet();
         self.required_pressure *= self.pressure_units.per_feet();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinematic_viscosity_default_is_water_at_20c() {
+        let options = SimulationOptions::default();
+        assert_eq!(options.kinematic_viscosity(), VISCOSITY);
+    }
+
+    #[test]
+    fn kinematic_viscosity_multiplier() {
+        let options = SimulationOptions {
+            viscosity: 1.32,
+            ..SimulationOptions::default()
+        };
+        assert!((options.kinematic_viscosity() - 1.32 * VISCOSITY).abs() < 1e-15);
+    }
+
+    #[test]
+    fn kinematic_viscosity_absolute_si() {
+        let options = SimulationOptions {
+            viscosity: 1.3e-6, // m²/s
+            unit_system: UnitSystem::SI,
+            ..SimulationOptions::default()
+        };
+        assert!((options.kinematic_viscosity() - 1.3e-6 / (MperFT * MperFT)).abs() < 1e-15);
+    }
+
+    #[test]
+    fn kinematic_viscosity_absolute_us() {
+        let options = SimulationOptions {
+            viscosity: 1.4e-5, // ft²/s
+            unit_system: UnitSystem::US,
+            ..SimulationOptions::default()
+        };
+        assert_eq!(options.kinematic_viscosity(), 1.4e-5);
     }
 }

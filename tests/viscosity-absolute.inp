@@ -1,0 +1,28 @@
+[TITLE]
+Darcy-Weisbach network with a non-default viscosity
+
+[JUNCTIONS]
+;ID  Elev  Demand
+J1   0     0
+J2   0     50
+
+[RESERVOIRS]
+;ID  Head
+R1   50
+
+[PIPES]
+;ID  Node1  Node2  Length  Diameter  Roughness  MinorLoss  Status
+P1   R1     J1     1000    200       0.05       0          Open
+P2   J1     J2     10      200       0.05       0          Open
+
+[TIMES]
+ Duration  0
+
+[OPTIONS]
+ Units      CMH
+ Headloss   D-W
+ Viscosity  0.0000013
+ Accuracy   0.00001
+ Trials     200
+
+[END]

@@ -17,7 +17,7 @@ use simplelog::{debug, error, warn};
 use crate::constants::{BIG_VALUE, PDA_MIN_DIFF, Q_ZERO};
 use crate::error::SolverError;
 use crate::model::control::ControlCondition;
-use crate::model::link::{LinkStatus, LinkTrait, LinkType};
+use crate::model::link::{LinkStatus, LinkTrait, LinkType, StatusInputs};
 use crate::model::network::Network;
 use crate::model::node::NodeType;
 use crate::model::options::{DemandModel, SimulationOptions};
@@ -354,15 +354,15 @@ impl HydraulicSolver {
             state.flows[i] -= dq;
 
             // check if the status of the link has changed
-            let new_status = link.update_status(
-                state.settings[i],
-                state.statuses[i],
-                state.flows[i],
-                state.heads[link.start_node],
-                state.heads[link.end_node],
-                network.nodes[link.start_node].elevation,
-                network.nodes[link.end_node].elevation,
-            );
+            let new_status = link.update_status(&StatusInputs {
+                setting: state.settings[i],
+                status: state.statuses[i],
+                flow: state.flows[i],
+                head_upstream: state.heads[link.start_node],
+                head_downstream: state.heads[link.end_node],
+                elevation_upstream: network.nodes[link.start_node].elevation,
+                elevation_downstream: network.nodes[link.end_node].elevation,
+            });
 
             if let Some(status) = new_status {
                 if state.statuses[i] != LinkStatus::TempClosed
