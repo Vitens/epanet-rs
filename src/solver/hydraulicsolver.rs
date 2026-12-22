@@ -1,11 +1,9 @@
 //! Hydraulic solver based on the Global Gradient Algorithm (Todini & Pilati, 1987).
 
+pub use crate::solver::linear::LinearSolver;
 use faer::linalg::cholesky::llt::factor::LltError::NonPositivePivot;
-use faer::prelude::*;
 use faer::sparse::linalg::LltError;
-use faer::sparse::linalg::solvers::{Llt, SymbolicLlt};
 use faer::sparse::{SparseColMat, SymbolicSparseColMat};
-use faer::{Mat, Side};
 
 use crate::solver::matrix::*;
 use crate::solver::state::SolverState;
@@ -60,7 +58,7 @@ pub struct HydraulicSolver {
     /// symbolic sparsity pattern
     pub sparsity_pattern: SymbolicSparseColMat<usize>,
     /// symbolic Cholesky factorization
-    pub symbolic_llt: SymbolicLlt<usize>,
+    pub symbolic_llt: LinearSolver,
     /// AMD fill-reducing permutation: perm_fwd[permuted] = original
     pub perm_fwd: Vec<usize>,
     /// precomputed Jacobian matrix
@@ -83,15 +81,12 @@ impl HydraulicSolver {
         // precompute the indices for the rows of the Jacobian matrix for each node
         let node_rows = map_nodes_to_rows(network, &sparsity_pattern, &node_to_unknown);
 
-        // generate the Jacobian matrix
-        let values = vec![0.0; sparsity_pattern.as_ref().row_idx().len()];
-        let jac = SparseColMat::new(sparsity_pattern.clone(), values.clone());
-
-        // precompute the AMD fill-reducing permutation for error mapping
-        let perm_fwd = compute_amd_permutation(&sparsity_pattern, &node_to_unknown);
-        // precompute the symbolic Cholesky factorization
-        let symbolic_llt = SymbolicLlt::try_new(jac.symbolic(), Side::Lower)
+        // Keep the public Jacobian template. Workers only allocate its values.
+        let values = vec![0.0; sparsity_pattern.compute_nnz()];
+        let jac = SparseColMat::new(sparsity_pattern.clone(), values);
+        let symbolic_llt = LinearSolver::new(&sparsity_pattern)
             .map_err(|e| SolverError::Factorization(e.to_string()))?;
+        let perm_fwd = symbolic_llt.permutation().to_vec();
 
         Ok(Self {
             node_to_unknown,
@@ -134,7 +129,7 @@ impl HydraulicSolver {
         let mut rhs = vec![0.0; unknown_nodes];
 
         let mut link_coefficients = ResistanceCoefficients::new(network.links.len());
-        let mut jac = self.jac.clone();
+        let mut linear = self.symbolic_llt.scratch();
 
         let mut excess_flows = vec![0.0; network.nodes.len()];
 
@@ -164,16 +159,8 @@ impl HydraulicSolver {
                 &grounded_nodes,
             );
 
-            // copy the values to the Jacobian matrix
-            jac.val_mut().copy_from_slice(&values);
-
-            // try to factorize the Jacobian matrix
-            let llt = match Llt::try_new_with_symbolic(
-                self.symbolic_llt.clone(),
-                jac.as_ref(),
-                Side::Lower,
-            ) {
-                Ok(llt) => llt,
+            match self.symbolic_llt.solve(&values, &mut rhs, &mut linear) {
+                Ok(()) => {}
                 Err(LltError::Numeric(NonPositivePivot { index })) => {
                     // get the original unknown index from the AMD permutation and translate it to a node index in the network
                     let original_unknown = self.perm_fwd[index - 1];
@@ -207,13 +194,10 @@ impl HydraulicSolver {
                 }
             };
 
-            // solve the system of equations
-            let dh = llt.solve(&Mat::from_fn(unknown_nodes, 1, |r, _| rhs[r]));
-
             // update the heads for the unknown nodes
             for (global, &head_id) in self.node_to_unknown.iter().enumerate() {
                 if let Some(i) = head_id {
-                    state.heads[global] = dh[(i, 0)];
+                    state.heads[global] = rhs[i];
                 }
             }
 

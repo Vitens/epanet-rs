@@ -10,6 +10,7 @@ The SolverState contains the flows, heads, demands, statuses, settings and resis
 
 pub mod assembly;
 pub mod hydraulicsolver;
+mod linear;
 pub mod matrix;
 pub mod result;
 pub mod state;
