@@ -15,6 +15,7 @@ categories = ["simulation", "science"]
 exclude = [
     ".github/**",
     "benchmarks/**",
+    "output/pdf/**",
     "tests/**",
     "TODO.md",
     "rust-toolchain.toml",

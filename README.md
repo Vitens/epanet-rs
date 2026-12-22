@@ -57,6 +57,8 @@ On eligible demand-driven networks, extended-period simulations automatically [r
 
 With `--parallel`, eligible demand-driven networks with pipes and throttle valves can also solve two independent reports together. Each report retains its own damping and convergence checks. The solver handles unpaired reports and pivot recovery individually.
 
+The [performance report](output/pdf/EPANET-RS-performance.pdf) compares input reading, initialization and hydraulic solving with EPANET 2.3.5. The [benchmark notes](benchmarks/performance/README.md) link the measurements to individual commits and explain how to reproduce them.
+
 ### Rust API 
 
 ```rust

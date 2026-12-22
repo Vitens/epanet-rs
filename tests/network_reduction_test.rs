@@ -96,11 +96,13 @@ fn reconstructed_reports_match_full_junction_solves() {
 #[ignore = "full benchmark comparison, run in release mode"]
 fn benchmark_against_full_system() {
     let net = Network::from_file("benchmarks/benchmark.inp").unwrap();
+    let times = &net.options.time_options;
+    let reports = times.duration / times.report_timestep + 1;
     for parallel in [false, true] {
         let results = Simulation::new(net.clone())
             .solve_hydraulics(parallel)
             .unwrap();
-        assert_eq!(results.heads.len(), 97);
+        assert_eq!(results.heads.len(), reports);
         let max_error = compare_to_full(&net, &results, parallel, [1e-5, 1e-3, 0.0]);
         println!(
             "parallel={parallel}, maximum absolute differences for heads, flows and demands {max_error:?}"

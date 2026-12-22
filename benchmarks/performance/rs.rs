@@ -1,0 +1,53 @@
+//! Time one fresh simulation. A separate, untimed run can export the f64
+//! report arrays to compare results without serialization in the benchmark.
+use epanet_rs::simulation::Simulation;
+use std::io::{BufWriter, Write};
+use std::time::Instant;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let input = args.next().ok_or("expected an INP file")?;
+    let mut parallel = false;
+    let mut dump = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--parallel" => parallel = true,
+            "--dump" => dump = Some(args.next().ok_or("missing dump path")?),
+            _ => return Err(format!("unknown argument {arg}").into()),
+        }
+    }
+
+    let start = Instant::now();
+    let mut simulation = Simulation::from_file(&input)?;
+    let loaded = Instant::now();
+    simulation.initialize_hydraulics()?;
+    let initialized = Instant::now();
+    let result = simulation.solve_hydraulics(parallel)?;
+    let finished = Instant::now();
+    std::hint::black_box(&result);
+
+    let times = &simulation.network.options.time_options;
+    let n = simulation.network.nodes.len();
+    let m = simulation.network.links.len();
+    let reports = times.duration / times.report_timestep + 1;
+    for (rows, width) in [(&result.heads, n), (&result.flows, m), (&result.demands, n)] {
+        assert_eq!(rows.len(), reports);
+        assert!(rows.iter().all(|row| row.len() == width));
+    }
+    println!(
+        "{} {} {} {n} {m} {reports}",
+        (loaded - start).as_nanos(),
+        (initialized - loaded).as_nanos(),
+        (finished - initialized).as_nanos()
+    );
+    if let Some(path) = dump {
+        let mut writer = BufWriter::with_capacity(1024 * 1024, std::fs::File::create(path)?);
+        for rows in [&result.heads, &result.flows, &result.demands] {
+            for x in rows.iter().flatten() {
+                writer.write_all(&x.to_ne_bytes())?;
+            }
+        }
+        writer.flush()?;
+    }
+    Ok(())
+}
