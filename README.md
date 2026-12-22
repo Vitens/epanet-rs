@@ -41,7 +41,7 @@ epanet-rs run <network_file.inp>
 epanet-rs run <network_file.inp> output.json
 
 # Run with parallel solving (for extended period simulations without tanks/controls)
-epanet-rs run <network_file.inp> < --parallel
+epanet-rs run <network_file.inp> --parallel
 
 # Convert network to different format (JSON or MessagePack)
 epanet-rs convert <network_file.inp> output.json
@@ -50,6 +50,10 @@ epanet-rs convert <network_file.inp> output.msgpack
 # Validate results against EPANET
 epanet-rs validate <network_file.inp>
 ```
+
+Release builds automatically group Darcy–Weisbach pipes by flow regime so the compiler can evaluate their coefficients with SIMD. The solver still assembles the matrix in the original link order.
+
+With `--parallel`, eligible demand-driven networks with pipes and throttle valves can also solve two independent reports together. Each report retains its own damping and convergence checks. The solver handles unpaired reports and pivot recovery individually.
 
 ### Rust API 
 

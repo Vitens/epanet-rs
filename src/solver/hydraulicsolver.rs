@@ -51,6 +51,44 @@ impl IterationStatistics {
     pub fn max_dq_converted(&self, options: &SimulationOptions) -> Cfs {
         self.max_dq * options.flow_units.per_cfs()
     }
+
+    #[inline]
+    pub(super) fn converged(&self, relative_change: f64, options: &SimulationOptions) -> bool {
+        relative_change < options.accuracy
+            && !self.status_changed
+            && self.max_dq_converted(options) < options.max_flow_change.unwrap_or(BIG_VALUE)
+    }
+}
+
+/// Under-relaxation state for one hydraulic solve. Reports in the same
+/// vector can converge at different rates and each has its own history.
+pub(super) struct Damping {
+    pub factor: f64,
+    previous: f64,
+}
+
+impl Damping {
+    pub(super) fn new() -> Self {
+        Self {
+            factor: 1.0,
+            previous: f64::INFINITY,
+        }
+    }
+
+    pub(super) fn update(&mut self, rel_change: f64, options: &SimulationOptions) {
+        if rel_change > self.previous && rel_change < options.damping_limit {
+            // residual increased near convergence: damp subsequent steps
+            self.factor = (self.factor * 0.5).max(0.25);
+        } else if rel_change < self.previous * 0.5 {
+            // strong improvement: restore full Newton steps
+            self.factor = 1.0;
+        } else if rel_change < self.previous {
+            // mild improvement: ease back toward full steps
+            self.factor = (self.factor * 1.2).min(1.0);
+        }
+        // update the previous relative change
+        self.previous = rel_change;
+    }
 }
 
 /// The main hydraulic solver struct
@@ -88,8 +126,8 @@ pub(crate) struct SolveScratch {
 /// pipes and throttle valves this gives the same first Jacobian, even when
 /// reservoir heads or demands change. Subsequent iterations are independent.
 pub(crate) struct SharedStart {
-    coefficients: ResistanceCoefficients,
-    factor: Vec<f64>,
+    pub(super) coefficients: ResistanceCoefficients,
+    pub(super) factor: Vec<f64>,
 }
 
 impl HydraulicSolver {
@@ -246,8 +284,7 @@ impl HydraulicSolver {
 
         // Adaptive under-relaxation: full Newton steps while residuals fall,
         // damp when the relative change starts increasing (limit cycles).
-        let mut damping_factor = 1.0;
-        let mut prev_rel_change = f64::INFINITY;
+        let mut damping = Damping::new();
 
         'gga: for iteration in 1..=network.options.max_trials {
             let coefficients = if let Some(start) = shared_start.filter(|_| iteration == 1) {
@@ -308,6 +345,7 @@ impl HydraulicSolver {
                 state.heads[node] = head;
             }
 
+            let damping_factor = damping.factor;
             let mut stats = self.update_links(network, state, plan, coefficients, damping_factor);
             self.update_emitter_flows(network, state, &mut stats, damping_factor, &plan.emitters);
             self.update_tank_links(network, state, &plan.tanks);
@@ -316,25 +354,11 @@ impl HydraulicSolver {
                 self.update_demand_flows(network, state, &mut stats, damping_factor);
             }
 
-            // Apply damping to attempt to stabilize the solution
             let rel_change = stats.relative_change(&network.options);
-            // Only apply damping if the relative change is increasing and the relative change is below the damping limit option
-            if rel_change > prev_rel_change && rel_change < network.options.damping_limit {
-                // residual increased near convergence: damp subsequent steps
-                damping_factor = (damping_factor * 0.5).max(0.25);
-            } else if rel_change < prev_rel_change * 0.5 {
-                // strong improvement: restore full Newton steps
-                damping_factor = 1.0;
-            } else if rel_change < prev_rel_change {
-                // mild improvement: ease back toward full steps
-                damping_factor = (damping_factor * 1.2).min(1.0);
-            }
-            // update the previous relative change
-            prev_rel_change = rel_change;
-
+            damping.update(rel_change, &network.options);
             debug!(
                 ">> Iteration {}: Relative change: {:.6}, Status changed: {}, damping factor: {:.3}",
-                iteration, rel_change, stats.status_changed, damping_factor
+                iteration, rel_change, stats.status_changed, damping.factor
             );
             debug!(
                 ">>>> Max flow change: {:.6} for link {}",
@@ -342,17 +366,7 @@ impl HydraulicSolver {
                 network.links[stats.max_dq_index].id
             );
 
-            let max_flow_change = network.options.max_flow_change.unwrap_or(BIG_VALUE);
-
-            // check for convergence:
-
-            // - relative change is less than the accuracy
-            // - no status changes
-            // - maximum flow change is less than the maximum flow change allowed
-            if rel_change < network.options.accuracy
-                && !stats.status_changed
-                && stats.max_dq_converted(&network.options) < max_flow_change
-            {
+            if stats.converged(rel_change, &network.options) {
                 // if pressure controls are active, apply them and continue the iteration
                 if self.apply_pressure_controls(network, state) {
                     continue 'gga;

@@ -273,28 +273,56 @@ impl Simulation {
         } else {
             None
         };
-        // A Rayon task can process several reports in its own scratch
-        // space. Write directly to disjoint rows and propagate the first
-        // error in report order, regardless of worker completion order.
-        let error = results.flows[1..=cycle]
-            .par_iter_mut()
-            .zip(&mut results.heads[1..=cycle])
-            .zip(&mut results.demands[1..=cycle])
-            .enumerate()
-            .map_init(
-                || (solver.scratch(), initial.clone()),
-                |(scratch, working), (i, ((flows, heads), demands))| {
-                    let time = (i + 1) * network.options.time_options.report_timestep;
-                    working.reset_for_patterns(&initial);
-                    patterns.apply(working, network, time);
-                    solver.solve_step(network, working, plan, scratch, shared_start.as_ref())?;
-                    SolverResult::write_report(working, &network.options, flows, heads, demands);
-                    Ok(())
-                },
-            )
-            .find_map_first(Result::err);
-        if let Some(err) = error {
-            return Err(err);
+        let paired = shared_start.as_ref().map_or(0, |start| {
+            let pair = crate::solver::paired::PairedReports {
+                solver,
+                network,
+                plan,
+                patterns,
+                initial: &initial,
+                start,
+            };
+            pair.solve_prefix(results, cycle)
+        });
+        // The scalar path handles general networks, a final unpaired
+        // report, or a retry if the packed solve hit a bad pivot.
+        if paired < cycle {
+            let offset = 1 + paired;
+            // A Rayon task can process several reports in its own scratch
+            // space. Write directly to disjoint rows and propagate the first
+            // error in report order, regardless of worker completion order.
+            let error = results.flows[offset..=cycle]
+                .par_iter_mut()
+                .zip(&mut results.heads[offset..=cycle])
+                .zip(&mut results.demands[offset..=cycle])
+                .enumerate()
+                .map_init(
+                    || (solver.scratch(), initial.clone()),
+                    |(scratch, working), (i, ((flows, heads), demands))| {
+                        let time = (i + offset) * network.options.time_options.report_timestep;
+                        working.reset_for_patterns(&initial);
+                        patterns.apply(working, network, time);
+                        solver.solve_step(
+                            network,
+                            working,
+                            plan,
+                            scratch,
+                            shared_start.as_ref(),
+                        )?;
+                        SolverResult::write_report(
+                            working,
+                            &network.options,
+                            flows,
+                            heads,
+                            demands,
+                        );
+                        Ok(())
+                    },
+                )
+                .find_map_first(Result::err);
+            if let Some(err) = error {
+                return Err(err);
+            }
         }
         if cycle < steps {
             for rows in [&mut results.flows, &mut results.heads, &mut results.demands] {

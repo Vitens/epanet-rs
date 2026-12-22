@@ -228,6 +228,19 @@ impl PatternPlan {
     }
 
     pub(crate) fn apply(&self, state: &mut SolverState, network: &Network, time: usize) {
+        self.apply_to(&mut state.heads, &mut state.demands, network, time);
+        if network.options.demand_model == DemandModel::PDA {
+            state.demand_flows.copy_from_slice(&state.demands);
+        }
+    }
+
+    pub(super) fn apply_to(
+        &self,
+        heads: &mut [f64],
+        demands: &mut [f64],
+        network: &Network,
+        time: usize,
+    ) {
         let options = &network.options;
         let times = &options.time_options;
         let period = (times.pattern_start + time) / times.pattern_timestep;
@@ -236,14 +249,11 @@ impl PatternPlan {
             values[period % values.len()]
         };
         for &(i, elevation, index) in &self.reservoirs {
-            state.heads[i] = elevation * multiplier(index);
+            heads[i] = elevation * multiplier(index);
         }
-        state.demands.fill(0.0);
+        demands.fill(0.0);
         for &(i, base, pattern) in &self.demands {
-            state.demands[i] += base * pattern.map_or(1.0, multiplier) * options.demand_multiplier;
-        }
-        if options.demand_model == DemandModel::PDA {
-            state.demand_flows.copy_from_slice(&state.demands);
+            demands[i] += base * pattern.map_or(1.0, multiplier) * options.demand_multiplier;
         }
     }
 }
