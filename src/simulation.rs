@@ -264,7 +264,11 @@ impl Simulation {
         if steps == 0 {
             return Ok(());
         }
-        let shared_start = if steps > 1 {
+        // All independent reports except time zero use the same starting
+        // state. Once every input pattern repeats at the same report offset,
+        // the resulting reports repeat exactly, including their warm start.
+        let cycle = Self::report_cycle(network).unwrap_or(steps).min(steps);
+        let shared_start = if cycle > 1 {
             solver.shared_start(network, &mut initial, plan)
         } else {
             None
@@ -272,10 +276,10 @@ impl Simulation {
         // A Rayon task can process several reports in its own scratch
         // space. Write directly to disjoint rows and propagate the first
         // error in report order, regardless of worker completion order.
-        let error = results.flows[1..=steps]
+        let error = results.flows[1..=cycle]
             .par_iter_mut()
-            .zip(&mut results.heads[1..=steps])
-            .zip(&mut results.demands[1..=steps])
+            .zip(&mut results.heads[1..=cycle])
+            .zip(&mut results.demands[1..=cycle])
             .enumerate()
             .map_init(
                 || (solver.scratch(), initial.clone()),
@@ -292,7 +296,43 @@ impl Simulation {
         if let Some(err) = error {
             return Err(err);
         }
+        if cycle < steps {
+            for rows in [&mut results.flows, &mut results.heads, &mut results.demands] {
+                let (first, rest) = rows[1..].split_at_mut(cycle);
+                rest.par_iter_mut().enumerate().for_each(|(i, row)| {
+                    row.copy_from_slice(&first[i % cycle]);
+                });
+            }
+        }
         Ok(())
+    }
+
+    /// Number of report intervals until every pattern realigns. A cycle
+    /// that overflows usize cannot be used to reduce the simulation.
+    fn report_cycle(network: &Network) -> Option<usize> {
+        fn gcd(mut a: usize, mut b: usize) -> usize {
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            a
+        }
+        if !network.controls.is_empty() || !network.rules.is_empty() {
+            return None;
+        }
+        let times = &network.options.time_options;
+        let mut cycle = 1;
+        for pattern in &network.patterns {
+            let duration = pattern
+                .multipliers
+                .len()
+                .checked_mul(times.pattern_timestep)?;
+            if duration == 0 {
+                return None;
+            }
+            let reports = duration / gcd(duration, times.report_timestep);
+            cycle = (cycle / gcd(cycle, reports)).checked_mul(reports)?;
+        }
+        Some(cycle)
     }
 
     /// Calculates the time step for the next hydraulic time step.
