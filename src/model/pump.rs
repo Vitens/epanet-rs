@@ -2,7 +2,9 @@
 
 use crate::constants::*;
 use crate::model::curve::{HeadCurve, HeadCurveType};
-use crate::model::link::{LinkCoefficients, LinkStatus, LinkTrait};
+use crate::model::link::{
+    CoefficientInputs, LinkCoefficients, LinkStatus, LinkTrait, StatusInputs,
+};
 use crate::model::options::SimulationOptions;
 use crate::model::units::UnitConversion;
 use serde::{Deserialize, Serialize};
@@ -20,17 +22,10 @@ pub struct Pump {
 
 impl LinkTrait for Pump {
     #[inline]
-    fn coefficients(
-        &self,
-        q: f64,
-        _resistance: f64,
-        setting: f64,
-        status: LinkStatus,
-        _: f64,
-        _: f64,
-        _: f64,
-        _: f64,
-    ) -> LinkCoefficients {
+    fn coefficients(&self, inputs: &CoefficientInputs) -> LinkCoefficients {
+        let CoefficientInputs {
+            q, setting, status, ..
+        } = *inputs;
         // for closed pumps, stalled pumps, or pumps with speed, act as closed pipe
         if status == LinkStatus::Closed
             || status == LinkStatus::Xhead
@@ -91,17 +86,8 @@ impl LinkTrait for Pump {
         BIG_VALUE
     }
 
-    fn update_status(
-        &self,
-        _: f64,
-        status: LinkStatus,
-        _: f64,
-        _: f64,
-        _: f64,
-        _: f64,
-        _: f64,
-    ) -> Option<LinkStatus> {
-        if status == LinkStatus::Xhead {
+    fn update_status(&self, inputs: &StatusInputs) -> Option<LinkStatus> {
+        if inputs.status == LinkStatus::Xhead {
             return Some(LinkStatus::Open); // reopen the pipe if it was temporarily closed
         }
         None

@@ -555,3 +555,45 @@ fn test_check_valve_feeding_gpv_with_steep_low_flow_segment() {
         );
     }
 }
+
+/// The Viscosity option is a multiplier on the viscosity of water at 20 °C (EPANET 2.3).
+/// Reference values computed with EPANET 2.3.3.
+#[test]
+fn test_viscosity_multiplier() {
+    let mut simulation =
+        Simulation::from_file("tests/viscosity.inp").expect("Failed to create simulation");
+    let result = simulation
+        .solve_hydraulics(false)
+        .expect("Failed to solve hydraulics");
+
+    let expected_heads = vec![("J1", 48.9708), ("J2", 48.9605), ("R1", 50.0)];
+    let expected_flows = vec![("P1", 50.0), ("P2", 50.0)];
+
+    verify_heads_and_flows(
+        &simulation.network,
+        &result,
+        &expected_heads,
+        &expected_flows,
+    );
+}
+
+/// A Viscosity value of at most 1e-3 is an absolute kinematic viscosity in user units (m²/s for SI).
+/// Reference values computed with EPANET 2.3.3.
+#[test]
+fn test_viscosity_absolute() {
+    let mut simulation =
+        Simulation::from_file("tests/viscosity-absolute.inp").expect("Failed to create simulation");
+    let result = simulation
+        .solve_hydraulics(false)
+        .expect("Failed to solve hydraulics");
+
+    let expected_heads = vec![("J1", 48.9775), ("J2", 48.9673), ("R1", 50.0)];
+    let expected_flows = vec![("P1", 50.0), ("P2", 50.0)];
+
+    verify_heads_and_flows(
+        &simulation.network,
+        &result,
+        &expected_heads,
+        &expected_flows,
+    );
+}

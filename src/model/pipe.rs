@@ -2,7 +2,7 @@
 
 use crate::constants::*;
 use crate::model::link::LinkStatus;
-use crate::model::link::{LinkCoefficients, LinkTrait};
+use crate::model::link::{CoefficientInputs, LinkCoefficients, LinkTrait, StatusInputs};
 use crate::model::options::{HeadlossFormula, SimulationOptions};
 use crate::model::units::{Cfs, Ft, UnitConversion, UnitSystem};
 
@@ -32,24 +32,21 @@ const H_EXPONENT: f64 = 1.852; // Hazen-Williams exponent
 
 impl LinkTrait for Pipe {
     #[inline]
-    fn coefficients(
-        &self,
-        q: Cfs,
-        r: f64,
-        _setting: f64,
-        status: LinkStatus,
-        _: f64,
-        _: f64,
-        _: f64,
-        _: f64,
-    ) -> LinkCoefficients {
+    fn coefficients(&self, inputs: &CoefficientInputs) -> LinkCoefficients {
+        let CoefficientInputs {
+            q,
+            resistance: r,
+            status,
+            viscosity,
+            ..
+        } = *inputs;
         // for closed pipes use headloss formula hloss = BIG_VALUE * q
         if status == LinkStatus::Closed || status == LinkStatus::TempClosed {
             return LinkCoefficients::simple(1.0 / BIG_VALUE, q);
         }
 
         if self.headloss_formula == HeadlossFormula::DarcyWeisbach {
-            let (mut g_inv, mut y) = self.dw_coefficients(q, r);
+            let (mut g_inv, mut y) = self.dw_coefficients(q, r, viscosity);
             if self.check_valve {
                 // add continuous check-valve barrier to prevent negative flows
                 (g_inv, y) = Pipe::add_cv_head_loss(q, g_inv, y);
@@ -109,17 +106,8 @@ impl LinkTrait for Pipe {
         }
     }
 
-    fn update_status(
-        &self,
-        _: f64,
-        status: LinkStatus,
-        _: f64,
-        _: f64,
-        _: f64,
-        _: f64,
-        _: f64,
-    ) -> Option<LinkStatus> {
-        if status == LinkStatus::TempClosed {
+    fn update_status(&self, inputs: &StatusInputs) -> Option<LinkStatus> {
+        if inputs.status == LinkStatus::TempClosed {
             return Some(LinkStatus::Open); // reopen the pipe if it was temporarily closed
         }
         None
@@ -146,11 +134,11 @@ impl Pipe {
     }
 
     /// Calculate the coefficients for the Darcy Weisbach headloss formula
-    fn dw_coefficients(&self, q: f64, r: f64) -> (f64, f64) {
+    fn dw_coefficients(&self, q: f64, r: f64, viscosity: f64) -> (f64, f64) {
         let q_abs = q.abs();
         let ml = self.minor_loss;
         let e = (self.roughness / 1000.0) / self.diameter; // relative roughness (use mf to ft)
-        let s = VISCOSITY * self.diameter; // kinematic viscosity * diameter
+        let s = viscosity * self.diameter; // kinematic viscosity * diameter
         // Laminar flow (Re <= 2000)
         // use Hagen-Poiseuille formula
         if q_abs <= A2 * s {

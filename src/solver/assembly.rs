@@ -1,7 +1,7 @@
 //! Assembly of the Jacobian matrix and right-hand side vector for the GGA system.
 
 use crate::constants::{PDA_MIN_DIFF, SMALL_VALUE};
-use crate::model::link::{LinkTrait, LinkType};
+use crate::model::link::{CoefficientInputs, LinkTrait, LinkType};
 use crate::model::network::Network;
 use crate::model::node::NodeType;
 use crate::model::options::DemandModel;
@@ -79,6 +79,9 @@ impl HydraulicSolver {
         link_coefficients: &mut ResistanceCoefficients,
         excess_flows: &[f64],
     ) {
+        // viscosity is a global option, compute it once per assembly
+        let viscosity = network.options.kinematic_viscosity();
+
         // iterate over the links
         for (i, link) in network.links.iter().enumerate() {
             // skip links with disabled nodes
@@ -88,16 +91,17 @@ impl HydraulicSolver {
 
             let q = state.flows[i];
             let csc_index = &self.csc_indices[i];
-            let mut coefficients = link.coefficients(
+            let mut coefficients = link.coefficients(&CoefficientInputs {
                 q,
-                state.resistances[i],
-                state.settings[i],
-                state.statuses[i],
-                excess_flows[link.start_node],
-                excess_flows[link.end_node],
-                network.nodes[link.start_node].elevation,
-                network.nodes[link.end_node].elevation,
-            );
+                resistance: state.resistances[i],
+                setting: state.settings[i],
+                status: state.statuses[i],
+                excess_flow_upstream: excess_flows[link.start_node],
+                excess_flow_downstream: excess_flows[link.end_node],
+                elevation_upstream: network.nodes[link.start_node].elevation,
+                elevation_downstream: network.nodes[link.end_node].elevation,
+                viscosity,
+            });
 
             if let LinkType::Valve(valve) = &link.link_type
                 && valve.valve_type == ValveType::GPV
