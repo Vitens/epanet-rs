@@ -14,9 +14,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from measure import compare, invoke
 
 
-def variants(bins, days):
+def variants(bins, days, serial):
     yield "EPANET", bins / "epanet-bench", []
     yield "baseline", bins / "orig-bin", []
+    if serial:
+        yield "grouped", bins / "stage1-bin", []
+        yield "continuity", bins / "stage2-bin", []
+        yield "final", bins / "ordered-bin", []
+        yield "final-4", bins / "ordered-bin", ["--ordered-threads", "4"]
+        return
     yield "patterns", bins / "stage1-bin", []
     yield "paths", bins / "stage2-bin", []
     for n in ([1, 2, 3, 4, 5, 6, 8, 10] if days == 1 else [1, 5]):
@@ -24,7 +30,7 @@ def variants(bins, days):
     yield "independent", bins / "ordered-bin", ["--parallel"]
 
 
-def measure(bins, source, out, work, rounds):
+def measure(bins, source, out, work, rounds, serial=False):
     original = source.read_bytes()
     rng = random.Random(273)
     with (out / "runs.csv").open("x", newline="") as raw, \
@@ -44,18 +50,21 @@ def measure(bins, source, out, work, rounds):
                 raise ValueError("Expected one duration in days")
             inp.write_bytes(data)
             print(f"{days}d SHA256 {hashlib.sha256(data).hexdigest()}", flush=True)
-            tasks = list(variants(bins, days))
+            tasks = list(variants(bins, days, serial))
             # The warm-up exports full-precision values. Timed runs only retain them in RAM.
             refs = []
             for name, path, flags in tasks:
-                dump = work / (name if name in ("EPANET", "baseline") else "candidate")
+                dump = work / (name if name in ("EPANET", "baseline", "final") else "candidate")
                 invoke(path, inp, flags, work, dump)
                 for ref in refs:
                     for row in compare(dump, work / ref, 96 * days + 1, ref == "EPANET"):
                         accuracy.writerow([days, name, ref, *row])
-                        if name != "independent" and (row[-1] or (ref == "baseline" and row[2])):
+                        # Continuity and gradient formulations can change rounding.
+                        # Scheduling the same path blocks must still agree exactly.
+                        exact = ref == "final" or (ref == "baseline" and (not serial or name == "grouped"))
+                        if name != "independent" and (row[-1] or (exact and row[2])):
                             raise ValueError(f"{name} vs {ref} diverged at {days}d: {row}")
-                if name in ("EPANET", "baseline"):
+                if name in ("EPANET", "baseline", "final"):
                     refs.append(name)
             checks.flush()
             samples = {name: [] for name, _, _ in tasks}
@@ -84,10 +93,11 @@ if __name__ == "__main__":
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--rounds", type=int, nargs=2, default=[9, 5])
+    parser.add_argument("--serial", action="store_true", help="compare the single-thread optimization series")
     args = parser.parse_args()
     if min(args.rounds) < 2:
         parser.error("Use at least two rounds per duration")
     args.output.mkdir(parents=True, exist_ok=True)
-    os.environ["RAYON_NUM_THREADS"] = "10"
+    os.environ["RAYON_NUM_THREADS"] = "1" if args.serial else "10"
     with tempfile.TemporaryDirectory() as work:
-        measure(args.binaries.resolve(), args.input, args.output, Path(work), args.rounds)
+        measure(args.binaries.resolve(), args.input, args.output, Path(work), args.rounds, args.serial)

@@ -58,6 +58,8 @@ Release builds automatically group Darcy–Weisbach pipes by flow regime so the 
 
 On eligible demand-driven networks, extended-period simulations automatically [reduce the hydraulic matrix](benchmarks/reduction.md) by removing dead ends and combining paths through degree-two junctions. The solver reconstructs all node heads and updates every original link. Changing the order of the calculations can introduce small floating-point differences.
 
+The [single-thread benchmarks](benchmarks/performance/ordered/serial/README.md) measure the default solver. It uses downstream demand to calculate dead-end flows and reconstructs interior heads once each timestep has converged.
+
 With `--ordered-threads N` or `simulation.solve_hydraulics_ordered(N)`, workers share the pipe calculations within each iteration. Each timestep starts from the previous solution. This option applies to eligible reduced networks and falls back to sequential execution on other networks. The default `solve_hydraulics(false)` uses one worker. See the [ordered performance and accuracy measurements](benchmarks/performance/ordered/README.md).
 
 With `--parallel` or `simulation.solve_hydraulics(true)`, independent reports start from the time-zero solution. Eligible networks with pipes and throttle valves can solve two reports together. Each report retains its own damping and convergence checks. The different starting point can change the converged flows.

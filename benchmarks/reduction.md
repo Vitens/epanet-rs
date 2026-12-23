@@ -4,7 +4,9 @@ The input contains 25,742 nodes, 26,683 links and 97 reports. For this network t
 
 ## Where the savings come from
 
-For each report, fixed downstream demand determines the flow into a dead-end branch. During each Newton iteration the solver evaluates the original link head loss equations. It then sums the linearized head drops along each path, accounting for withdrawals at intermediate junctions. After solving for the retained heads, it reconstructs the path and branch heads and runs the existing flow update, damping and convergence checks on all links. Parallel reports still share the full first factorization.
+For each report, fixed downstream demand determines the flow into a dead-end branch. The solver sums the linearized head drops along each path, accounting for withdrawals at intermediate junctions, and solves for the retained heads.
+
+The [ordered solver](performance/ordered/serial/README.md) updates path flows from the incoming flow and cumulative withdrawals. The first undamped iteration establishes each branch flow. All original links contribute to the convergence checks. Interior and branch heads are recovered after convergence. The independent-report mode still shares the full first factorization and reconstructs heads at every iteration.
 
 This branch tries reduction for extended simulations with at least 256 unknown junction heads. It keeps the full system if fewer than half of the unknowns can be eliminated. The optimization requires fixed demands, reservoirs, ordinary pipes or throttle valves, and no active emitters, tanks, controls, rules, disabled nodes, check valves or temporary closures. Closed links retain their finite resistance and both endpoints. Single-step solves continue to use the full matrix.
 

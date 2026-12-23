@@ -1,5 +1,7 @@
 # Ordered hydraulic solves on `benchmark.inp`
 
+These measurements cover revisions through `2e7d921`. The [single-thread follow-up](serial/README.md) benchmarks three subsequent changes to the default solver and compares them with the four-worker mode.
+
 The custom solver took **78.45 ms** for one day with four CPU workers. The previous sequential solver took **155.66 ms**. Both advanced through all 97 reports in time order. Every reported head, flow and demand matched exactly.
 
 The 100 ms goal applies to the **solve**. With four workers, reading took 19.61 ms and initialization took 9.38 ms. The median for all three phases together was **108.17 ms**. On one CPU thread the new solver took **127.95 ms** to solve.

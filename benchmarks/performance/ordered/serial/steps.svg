@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="340" viewBox="0 0 900 340" role="img" aria-labelledby="title description">
+<title id="title">Single-thread hydraulic solve time by revision</title>
+<desc id="description">Across 15 runs, median one-day solve time fell from 125.85 to 89.98 milliseconds. The dashed line marks 100 milliseconds.</desc>
+<rect width="900" height="340" fill="white"/>
+<g fill="#132f40" font-family="Arial, Helvetica, sans-serif">
+<text x="24" y="34" font-size="21" font-weight="bold">Single-thread hydraulic solve time</text>
+<text x="24" y="58" font-size="15">One day · 97 reports · Median of 15 runs on Apple M2 Pro · Lower is faster</text>
+<path d="M210.0 98 V303" stroke="#d7e1e6"/><text x="210.0" y="323" text-anchor="middle" font-size="14">0 ms</text>
+<path d="M316.25 98 V303" stroke="#d7e1e6"/><text x="316.25" y="323" text-anchor="middle" font-size="14">25 ms</text>
+<path d="M422.5 98 V303" stroke="#d7e1e6"/><text x="422.5" y="323" text-anchor="middle" font-size="14">50 ms</text>
+<path d="M528.75 98 V303" stroke="#d7e1e6"/><text x="528.75" y="323" text-anchor="middle" font-size="14">75 ms</text>
+<path d="M635.0 98 V303" stroke="#d7e1e6"/><text x="635.0" y="323" text-anchor="middle" font-size="14">100 ms</text>
+<path d="M741.25 98 V303" stroke="#d7e1e6"/><text x="741.25" y="323" text-anchor="middle" font-size="14">125 ms</text>
+<path d="M847.5 98 V303" stroke="#d7e1e6"/><text x="847.5" y="323" text-anchor="middle" font-size="14">150 ms</text>
+<text x="24" y="128" font-size="16">Previous solver</text><rect x="210" y="107" width="534.85" height="31" fill="#41617a"/>
+<text x="300" y="128" fill="white" text-anchor="end" font-size="15" font-weight="bold">125.85 ms</text>
+<text x="24" y="179" font-size="16">Grouped paths</text><rect x="210" y="158" width="477.73" height="31" fill="#41617a"/>
+<text x="300" y="179" fill="white" text-anchor="end" font-size="15" font-weight="bold">112.41 ms</text>
+<text x="24" y="230" font-size="16">Flow from continuity</text><rect x="210" y="209" width="419.97" height="31" fill="#41617a"/>
+<text x="300" y="230" fill="white" text-anchor="end" font-size="15" font-weight="bold">98.82 ms</text>
+<text x="24" y="281" font-size="16">Direct gradients</text><rect x="210" y="260" width="382.43" height="31" fill="#006a72"/>
+<text x="300" y="281" fill="white" text-anchor="end" font-size="15" font-weight="bold">89.98 ms</text>
+<path d="M635 95 V303" stroke="white" stroke-width="3"/><path d="M635 95 V303" stroke="#a6441b" stroke-dasharray="6 4" stroke-width="2"/><text x="635" y="87" fill="#a6441b" font-size="15" font-weight="bold" text-anchor="middle">100 ms target</text>
+</g>
+</svg>
