@@ -130,18 +130,27 @@ impl HydraulicSolver {
         // viscosity is a global option, compute it once per assembly
         let viscosity = network.options.kinematic_viscosity();
 
+        crate::model::pipe::PipeLoss::batch::<1>(
+            &plan.batched_pipes,
+            &state.resistances,
+            &state.statuses,
+            |i, _| state.flows[i],
+            |i, _, coeff| (link_coefficients.g_inv[i], link_coefficients.y[i]) = coeff,
+        );
         // Preserve the original accumulation order, including parallel pipes.
         for (i, prepared) in plan.interior.iter().enumerate() {
             if let Some(p) = prepared {
                 let q = state.flows[i];
-                let (g_inv, y) = p.loss.coefficients(
-                    q,
-                    state.resistances[i],
-                    state.settings[i],
-                    state.statuses[i],
-                );
-                link_coefficients.g_inv[i] = g_inv;
-                link_coefficients.y[i] = y;
+                if let Some(loss) = p.loss {
+                    (link_coefficients.g_inv[i], link_coefficients.y[i]) = loss.coefficients(
+                        q,
+                        state.resistances[i],
+                        state.settings[i],
+                        state.statuses[i],
+                    );
+                }
+                let g_inv = link_coefficients.g_inv[i];
+                let y = link_coefficients.y[i];
                 values[p.diag_u as usize] += g_inv;
                 rhs[p.u as usize] -= q - y;
                 values[p.diag_v as usize] += g_inv;
