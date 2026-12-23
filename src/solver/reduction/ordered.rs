@@ -2,12 +2,13 @@
 //! whole paths and their attached trees. Only the retained junctions and
 //! reservoirs cross block boundaries.
 use super::{LinkStatus, Network, PassiveLink, Reduction, Segment, SolvePlan, SolverState};
+use crate::model::options::SimulationOptions;
+use crate::model::pipe::FixedPipes;
 use crate::solver::hydraulicsolver::{Damping, IterationStatistics};
 use crate::solver::lanes::Lanes;
 use crate::solver::result::SolverResult;
 use crate::solver::state::PatternPlan;
-
-use crate::model::pipe::FixedPipes;
+use rayon::prelude::*;
 
 // Keep whole paths together so a worker can recover all interior heads
 // without writing to another block. Branches are appended afterwards.
@@ -242,6 +243,62 @@ impl Reduction {
         }
         Some(blocks)
     }
+
+    fn ordered_step(
+        &self,
+        w: &mut super::Workspace<f64>,
+        blocks: &mut [Block],
+        state: &SolverState,
+        heads: &mut [f64],
+        options: &SimulationOptions,
+        multi: bool,
+    ) -> Option<()> {
+        let mut damping = Damping::new();
+
+        for _ in 0..options.max_trials {
+            let good = if multi {
+                blocks
+                    .par_iter_mut()
+                    .all(|b| b.linearize(&w.withdrawals, state))
+            } else {
+                blocks
+                    .iter_mut()
+                    .all(|b| b.linearize(&w.withdrawals, state))
+            };
+            if !good {
+                return None;
+            }
+            self.clear_matrix(w);
+            for (path, local) in self.paths.iter().zip(blocks.iter().flat_map(|b| &b.paths)) {
+                path.accumulate(w, heads, local.conductance, local.offset, local.demand);
+            }
+            if !self.solve_core(w, heads) {
+                return None;
+            }
+            if multi {
+                blocks
+                    .par_iter_mut()
+                    .for_each(|b| b.update(&w.withdrawals, heads, damping.factor));
+            } else {
+                for b in blocks.iter_mut() {
+                    b.update(&w.withdrawals, heads, damping.factor);
+                }
+            }
+            // Combine block sums in a fixed order, independent of scheduling.
+            let mut stats = IterationStatistics::default();
+            for b in blocks.iter() {
+                stats.sum_q += b.stats.sum_q;
+                stats.sum_dq += b.stats.sum_dq;
+                stats.max_dq = stats.max_dq.max(b.stats.max_dq);
+            }
+            let rel = stats.relative_change(options);
+            damping.update(rel, options);
+            if stats.converged(rel, options) {
+                return Some(());
+            }
+        }
+        None
+    }
 }
 
 impl SolvePlan {
@@ -253,86 +310,72 @@ impl SolvePlan {
         state: &mut SolverState,
         patterns: &PatternPlan,
         results: &mut SolverResult,
+        workers: usize,
     ) -> Option<()> {
         let r = self.reduction.as_ref()?;
         let mut blocks = r.blocks(network, state)?;
-        let mut buf = None;
-        let mut heads = state.heads.clone();
-        let options = &network.options;
-        let qs = options.flow_units.per_cfs();
-        let hs = options.unit_system.per_feet();
+        let workers = if workers > 1 {
+            let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+            workers.min(blocks.len()).min(available)
+        } else {
+            1
+        };
+        let multi = workers > 1;
+        let mut run = || {
+            let mut buf = None;
+            let mut heads = state.heads.clone();
+            let options = &network.options;
+            let qs = options.flow_units.per_cfs();
+            let hs = options.unit_system.per_feet();
 
-        for step in 0..results.heads.len() {
-            let demands = &mut results.demands[step];
-            patterns.apply_to(
-                &mut heads,
-                demands,
-                network,
-                step * options.time_options.report_timestep,
-            );
-            let w = r.prepare(&mut buf, heads.len(), |i| demands[i]);
-            let mut damping = Damping::new();
-            let mut converged = false;
-            for _ in 0..options.max_trials {
-                let good = blocks
-                    .iter_mut()
-                    .all(|b| b.linearize(&w.withdrawals, state));
-                if !good {
-                    return None;
+            for step in 0..results.heads.len() {
+                let demands = &mut results.demands[step];
+                patterns.apply_to(
+                    &mut heads,
+                    demands,
+                    network,
+                    step * options.time_options.report_timestep,
+                );
+                let w = r.prepare(&mut buf, heads.len(), |i| demands[i]);
+                r.ordered_step(w, &mut blocks, state, &mut heads, options, multi)?;
+                let last = step + 1 == results.heads.len();
+                let f = &mut results.flows[step];
+                let h = &mut results.heads[step];
+                for (dest, &x) in h.iter_mut().zip(&heads) {
+                    *dest = x * hs;
                 }
-                r.clear_matrix(w);
-                for (path, local) in r.paths.iter().zip(blocks.iter().flat_map(|b| &b.paths)) {
-                    path.accumulate(w, &heads, local.conductance, local.offset, local.demand);
-                }
-                if !r.solve_core(w, &mut heads) {
-                    return None;
-                }
-                for b in &mut blocks {
-                    b.update(&w.withdrawals, &heads, damping.factor);
-                }
-                // Combine block sums in a fixed order, independent of scheduling.
-                let mut stats = IterationStatistics::default();
-                for b in &blocks {
-                    stats.sum_q += b.stats.sum_q;
-                    stats.sum_dq += b.stats.sum_dq;
-                    stats.max_dq = stats.max_dq.max(b.stats.max_dq);
-                }
-                let rel = stats.relative_change(options);
-                damping.update(rel, options);
-                if stats.converged(rel, options) {
-                    converged = true;
-                    break;
-                }
-            }
-            if !converged {
-                return None;
-            }
-            let last = step + 1 == results.heads.len();
-            let f = &mut results.flows[step];
-            let h = &mut results.heads[step];
-            for (dest, &x) in h.iter_mut().zip(&heads) {
-                *dest = x * hs;
-            }
-            for b in &blocks {
-                for ((e, &q), &v) in b.edges.iter().zip(&b.flows).zip(&b.heads) {
-                    f[e.link] = q * qs;
-                    h[e.end] = v * hs;
-                }
-            }
-            if last {
-                state.demands.copy_from_slice(demands);
-                state.heads.copy_from_slice(&heads);
                 for b in &blocks {
                     for ((e, &q), &v) in b.edges.iter().zip(&b.flows).zip(&b.heads) {
-                        state.flows[e.link] = q;
-                        state.heads[e.end] = v;
+                        f[e.link] = q * qs;
+                        h[e.end] = v * hs;
                     }
                 }
+                if last {
+                    state.demands.copy_from_slice(demands);
+                    state.heads.copy_from_slice(&heads);
+                    for b in &blocks {
+                        for ((e, &q), &v) in b.edges.iter().zip(&b.flows).zip(&b.heads) {
+                            state.flows[e.link] = q;
+                            state.heads[e.end] = v;
+                        }
+                    }
+                }
+                for d in demands {
+                    *d *= qs;
+                }
             }
-            for d in demands {
-                *d *= qs;
-            }
+            Some(())
+        };
+        if multi {
+            // Build one pool for the entire series. A failed pool creation
+            // leaves the caller free to use the ordinary sequential solver.
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .ok()?
+                .install(run)
+        } else {
+            run()
         }
-        Some(())
     }
 }

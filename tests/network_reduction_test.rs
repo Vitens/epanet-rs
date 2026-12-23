@@ -155,3 +155,101 @@ fn compare_to_full(
     }
     max_error
 }
+
+fn check_ordered(net: &Network) -> SolverResult {
+    let mut reference = Simulation::new(net.clone());
+    let expected = reference.solve_hydraulics(false).unwrap();
+    let last = reference.state.as_ref().unwrap();
+    for workers in [1, 4] {
+        let mut sim = Simulation::new(net.clone());
+        let actual = sim.solve_hydraulics_ordered(workers).unwrap();
+        for (field, got, want) in [
+            ("heads", &actual.heads, &expected.heads),
+            ("flows", &actual.flows, &expected.flows),
+            ("demands", &actual.demands, &expected.demands),
+        ] {
+            assert_eq!(got.len(), want.len());
+            for (step, (a, b)) in got.iter().zip(want).enumerate() {
+                assert!(a == b, "{field} at report {step} with {workers} workers");
+            }
+        }
+        assert!(sim.solved);
+        assert_eq!(sim.time, reference.time);
+        assert_eq!(sim.time, net.options.time_options.duration);
+        let state = sim.state.as_ref().unwrap();
+        assert_eq!(state.heads, last.heads);
+        assert_eq!(state.flows, last.flows);
+        assert_eq!(state.demands, last.demands);
+        assert_eq!(state.emitter_flows, last.emitter_flows);
+        assert_eq!(state.demand_flows, last.demand_flows);
+        assert_eq!(state.statuses, last.statuses);
+        assert_eq!(state.settings, last.settings);
+        assert_eq!(state.resistances, last.resistances);
+        assert_eq!(state.topology_version, last.topology_version);
+        assert_eq!(state.properties_version, last.properties_version);
+    }
+    expected
+}
+
+#[test]
+fn ordered_workers_preserve_sequential_reports_and_state_across_paths() {
+    // The existing fixture includes a loop, patterned reservoir and varying demands.
+    // Add eight long paths sharing two retained junctions. Attach a short tree
+    // halfway along each so its parent head must come from the right path.
+    let mut net = network_with_paths_and_branches();
+    for path in 0..8 {
+        let first = net.nodes.len();
+        let end = first + 520 + path;
+        for i in first..end + 4 {
+            net.add_junction(
+                &i.to_string(),
+                &JunctionData {
+                    demands: vec![Demand {
+                        basedemand: 0.00001 * (1 + i % 5) as f64,
+                        pattern: Some("usage".into()),
+                        pattern_index: None,
+                        name: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let mut pipe = |u: usize, v: usize| {
+            let id = net.links.len();
+            let (start, end) = if id % 3 == 0 { (v, u) } else { (u, v) };
+            net.add_pipe(
+                &id.to_string(),
+                &PipeData {
+                    start_node: start.to_string().into(),
+                    end_node: end.to_string().into(),
+                    length: 10.0,
+                    diameter: 6.0 + (path % 3) as f64,
+                    roughness: 0.1,
+                    minor_loss: if id % 17 == 0 { 0.2 } else { 0.0 },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        };
+        pipe(33, first);
+        for i in first + 1..end {
+            pipe(i - 1, i);
+        }
+        pipe(end - 1, 98);
+        pipe(first + 260, end);
+        pipe(end, end + 1);
+        pipe(end, end + 2);
+        pipe(end + 1, end + 3);
+    }
+    let results = check_ordered(&net);
+    assert_ne!(results.demands[0], results.demands[1]);
+    assert_ne!(results.heads[0][0], results.heads[1][0]);
+    compare_to_full(&net, &results, false, [1e-5, 1e-6, 0.0]);
+}
+
+#[test]
+fn ordered_workers_fall_back_to_sequential_tank_and_control_updates() {
+    let net = Network::from_file("tests/2tanks-controls.inp").unwrap();
+    check_ordered(&net);
+}

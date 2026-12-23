@@ -164,6 +164,26 @@ impl Simulation {
     /// Simulations can be run in parallel or sequentially. Parallel mode is only supported for networks without tanks or pressure controls.
     /// Returns a SolverResult containing the flows and heads at each report step.
     pub fn solve_hydraulics(&mut self, parallel: bool) -> Result<SolverResult, SolverError> {
+        self.solve_series(parallel, 1)
+    }
+
+    /// Advance in time order, using up to `workers` CPU threads inside each
+    /// hydraulic iteration. Every step starts from the previous solution.
+    /// This mode splits paths of a reduced, fixed-demand network across
+    /// workers. Other networks follow the existing sequential solver.
+    /// Zero or one worker runs on the calling thread.
+    pub fn solve_hydraulics_ordered(
+        &mut self,
+        workers: usize,
+    ) -> Result<SolverResult, SolverError> {
+        self.solve_series(false, workers)
+    }
+
+    fn solve_series(
+        &mut self,
+        parallel: bool,
+        workers: usize,
+    ) -> Result<SolverResult, SolverError> {
         if self
             .solver
             .as_ref()
@@ -201,7 +221,7 @@ impl Simulation {
             && !network.has_quality()
             && times.duration % times.report_timestep == 0
             && plan
-                .ordered(network, state, &patterns, &mut results)
+                .ordered(network, state, &patterns, &mut results, workers)
                 .is_some()
         {
             self.time = times.duration;

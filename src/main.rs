@@ -43,6 +43,9 @@ enum Commands {
         /// Run timesteps in parallel (experimental)
         #[arg(short, long)]
         parallel: bool,
+        /// Use up to N CPU workers within each timestep, keeping timesteps in order
+        #[arg(long, conflicts_with = "parallel")]
+        ordered_threads: Option<std::num::NonZeroUsize>,
         /// Print verbose output during solving
         #[arg(short, long)]
         verbose: bool,
@@ -119,6 +122,7 @@ fn main() -> Result<(), String> {
             input_file,
             output_file,
             parallel,
+            ordered_threads,
             print_results,
             quiet,
             ..
@@ -127,6 +131,7 @@ fn main() -> Result<(), String> {
                 &input_file,
                 output_file.as_deref(),
                 parallel,
+                ordered_threads,
                 print_results,
                 quiet,
             );
@@ -160,6 +165,7 @@ fn run_solver(
     input_file: &str,
     output_file: Option<&str>,
     parallel: bool,
+    ordered_threads: Option<std::num::NonZeroUsize>,
     print_results: bool,
     quiet: bool,
 ) {
@@ -195,7 +201,12 @@ fn run_solver(
         std::process::exit(1);
     });
 
-    let result = simulation.solve_hydraulics(parallel).unwrap_or_else(|e| {
+    let result = if let Some(n) = ordered_threads {
+        simulation.solve_hydraulics_ordered(n.get())
+    } else {
+        simulation.solve_hydraulics(parallel)
+    }
+    .unwrap_or_else(|e| {
         error!("Solver failed: {}", e);
         std::process::exit(1);
     });
