@@ -1,7 +1,9 @@
-//! Ordered extended-period solves for reduced networks. Each block owns
-//! whole paths and their attached trees. Only the retained junctions and
-//! reservoirs cross block boundaries.
-use super::{LinkStatus, Network, PassiveLink, Reduction, Segment, SolvePlan, SolverState};
+//! Time-ordered solves for reduced demand-driven networks. Continuity fixes
+//! all flows in a dead-end tree, and leaves one unknown flow per path.
+//! Only the retained junction heads enter the sparse solve.
+use super::{
+    Branch, LinkStatus, Network, PassiveLink, Reduction, Segment, SolvePlan, SolverState, Workspace,
+};
 use crate::model::options::SimulationOptions;
 use crate::model::pipe::FixedPipes;
 use crate::solver::hydraulicsolver::{Damping, IterationStatistics};
@@ -10,8 +12,6 @@ use crate::solver::result::SolverResult;
 use crate::solver::state::PatternPlan;
 use rayon::prelude::*;
 
-// Keep whole paths together so a worker can recover all interior heads
-// without writing to another block. Branches are appended afterwards.
 const SEGMENTS_PER_BLOCK: usize = 512;
 
 struct LocalPath {
@@ -23,39 +23,30 @@ struct LocalPath {
     demand: f64,
 }
 
-enum Parent {
-    Local(usize),
-    Core(usize),
-}
-
 #[derive(Default)]
-struct Block {
-    paths: Vec<LocalPath>,
-    edges: Vec<Segment>,
-    parents: Vec<Parent>,
-    flows: Vec<f64>,
-    heads: Vec<f64>,
+struct Coefficients {
     g: Vec<f64>,
     y: Vec<f64>,
-    prefix: Vec<[f64; 2]>,
     pipes: FixedPipes,
     linear: Vec<usize>,
     other: Vec<(usize, PassiveLink, usize)>,
-    stats: IterationStatistics,
 }
 
-impl Block {
-    fn prepare(&mut self, network: &Network, state: &SolverState) -> Option<()> {
-        let n = self.edges.len();
-        self.g.resize(n, 0.);
-        self.y.resize(n, 0.);
-        self.heads.resize(n, 0.);
-        self.prefix.resize(n - self.parents.len(), [0.; 2]);
+impl Coefficients {
+    fn new(
+        network: &Network,
+        state: &SolverState,
+        links: impl ExactSizeIterator<Item = usize>,
+    ) -> Option<Self> {
+        let n = links.len();
+        let mut batch = Self {
+            g: vec![0.; n],
+            y: vec![0.; n],
+            ..Self::default()
+        };
         let visc = network.options.kinematic_viscosity();
         let mut pipes = Vec::with_capacity(n);
-        for (k, e) in self.edges.iter().enumerate() {
-            let i = e.link;
-            self.flows.push(state.flows[i]);
+        for (k, i) in links.enumerate() {
             let loss = PassiveLink::new(&network.links[i], visc)?;
             if let PassiveLink::Pipe(pipe) = loss
                 && pipe.supports_batch()
@@ -68,160 +59,212 @@ impl Block {
             } else if let PassiveLink::Throttle(p) = loss
                 && let Some(gradient) = p.constant_gradient(state.statuses[i], state.settings[i])
             {
-                self.g[k] = gradient.recip();
-                self.linear.push(k);
+                batch.g[k] = gradient.recip();
+                batch.linear.push(k);
             } else {
-                self.other.push((k, loss, i));
+                batch.other.push((k, loss, i));
             }
         }
-        self.pipes = FixedPipes::new(pipes.into_iter());
-        Some(())
+        batch.pipes = FixedPipes::new(pipes.into_iter());
+        Some(batch)
     }
 
-    fn linearize(&mut self, withdrawals: &[f64], state: &SolverState) -> bool {
-        let f = &self.flows;
-        let g = &mut self.g;
-        let y = &mut self.y;
-        self.pipes.eval(f, g, y);
+    fn evaluate(&mut self, state: &SolverState, flows: &[f64]) -> bool {
+        self.pipes.eval(flows, &mut self.g, &mut self.y);
         for &i in &self.linear {
-            y[i] = f[i];
+            self.y[i] = flows[i];
         }
         for &(i, loss, link) in &self.other {
-            (g[i], y[i]) = loss.coefficients(
-                f[i],
+            (self.g[i], self.y[i]) = loss.coefficients(
+                flows[i],
                 state.resistances[link],
                 state.settings[link],
                 state.statuses[link],
             );
         }
-        if !g.iter().fold(true, |ok, &x| ok & x.valid_conductance()) {
+        self.g
+            .iter()
+            .fold(true, |ok, &x| ok & x.valid_conductance())
+    }
+}
+
+#[derive(Default)]
+struct Block {
+    paths: Vec<LocalPath>,
+    edges: Vec<Segment>,
+    flows: Vec<f64>,
+    // Withdrawal upstream of each segment in path order.
+    withdrawn: Vec<f64>,
+    coefficients: Coefficients,
+    prefix: Vec<[f64; 2]>,
+    stats: IterationStatistics,
+}
+
+impl Block {
+    // All iterations in a timestep share the same withdrawal profile.
+    fn set_demands(&mut self, withdrawals: &[f64]) {
+        let mut first = 0;
+        for path in &mut self.paths {
+            let mut demand = 0.;
+            for k in first..path.last {
+                self.withdrawn[k] = demand;
+                demand += withdrawals[self.edges[k].end];
+            }
+            self.withdrawn[path.last] = demand;
+            path.demand = demand;
+            first = path.last + 1;
+        }
+    }
+
+    fn linearize(&mut self, state: &SolverState) -> bool {
+        if !self.coefficients.evaluate(state, &self.flows) {
             return false;
         }
-        // For each path, keep the same linearized head drop Q*r - s
-        // and demand prefix as the general reduced solve.
-        let mut start = 0;
         let n = self.prefix.len();
         let edges = &self.edges[..n];
-        let f = &f[..n];
-        let y = &y[..n];
-        let g = &g[..n];
+        let f = &self.flows[..n];
+        let y = &self.coefficients.y[..n];
+        let g = &self.coefficients.g[..n];
+        let d = &self.withdrawn[..n];
+        let mut first = 0;
         for path in &mut self.paths {
             assert!(path.last < n);
-            let (mut r, mut s, mut d) = (0., 0., 0.);
-            for k in start..path.last {
-                let step = &edges[k];
+            // After segment k, the cumulative head drop is Q_in * r - s.
+            let (mut r, mut s) = (0., 0.);
+            for k in first..=path.last {
                 let res = g[k].recip();
                 r += res;
-                s += (d + step.sign * (f[k] - y[k])) * res;
+                s += (d[k] + edges[k].sign * (f[k] - y[k])) * res;
                 self.prefix[k] = [r, s];
-                d += withdrawals[step.end];
             }
-            let k = path.last;
-            // The final endpoint is retained. Its demand belongs to the core.
-            let res = g[k].recip();
-            r += res;
-            s += (d + edges[k].sign * (f[k] - y[k])) * res;
-            self.prefix[k] = [r, s];
-            path.demand = d;
             path.conductance = r.recip();
             path.offset = s * path.conductance;
-            start = k + 1;
+            first = path.last + 1;
         }
         true
     }
 
-    #[inline]
-    fn update_flow(
-        q: &mut f64,
-        g: f64,
-        y: f64,
-        dh: f64,
-        omega: f64,
-        stats: &mut IterationStatistics,
-    ) {
-        let dq = omega * (y - g * dh);
-        *q -= dq;
-        stats.max_dq = stats.max_dq.max(dq.abs());
-        stats.sum_dq += dq.abs();
-        stats.sum_q += q.abs();
-    }
-
-    // Recover each head and immediately update its incoming link. The
-    // stored sign maps the path orientation back to the original link.
-    fn update(&mut self, withdrawals: &[f64], heads: &[f64], omega: f64) {
+    // The undamped Newton solution satisfies continuity exactly. In the
+    // path orientation each segment carries Q_in minus prior withdrawals.
+    fn update(&mut self, heads: &[f64], omega: f64) {
         let mut stats = IterationStatistics::default();
         let n = self.prefix.len();
-        let edges = &self.edges[..n];
         let f = &mut self.flows[..n];
-        let y = &self.y[..n];
-        let g = &self.g[..n];
-        let h = &mut self.heads[..n];
+        let edges = &self.edges[..n];
+        let d = &self.withdrawn[..n];
+        let mut first = 0;
+        for path in &self.paths {
+            let q = (heads[path.start] - heads[path.end] + self.prefix[path.last][1])
+                * path.conductance;
+            for k in first..=path.last {
+                let target = edges[k].sign * (q - d[k]);
+                let dq = omega * (f[k] - target);
+                f[k] = if omega == 1.0 { target } else { f[k] - dq };
+                stats.max_dq = stats.max_dq.max(dq.abs());
+                stats.sum_q += f[k].abs();
+                stats.sum_dq += dq.abs();
+            }
+            first = path.last + 1;
+        }
+        self.stats = stats;
+    }
+
+    // Only the final linearization needs interior heads. Use the undamped
+    // head solution even when the flow update was under-relaxed.
+    fn recover(&self, heads: &mut [f64], flows: &mut [f64]) {
         let mut first = 0;
         for path in &self.paths {
             let start = heads[path.start];
-            let end = heads[path.end];
-            let q = (start - end + self.prefix[path.last][1]) * path.conductance;
-            let mut prev = start;
+            let q = (start - heads[path.end] + self.prefix[path.last][1]) * path.conductance;
             for k in first..path.last {
+                flows[self.edges[k].link] = self.flows[k];
                 let [r, s] = self.prefix[k];
-                let v = start + (s - q * r);
-                h[k] = v;
-                Self::update_flow(
-                    &mut f[k],
-                    g[k],
-                    y[k],
-                    (prev - v) * edges[k].sign,
-                    omega,
-                    &mut stats,
-                );
-                prev = v;
+                heads[self.edges[k].end] = start + (s - q * r);
             }
-            h[path.last] = end;
-            let k = path.last;
-            Self::update_flow(
-                &mut f[k],
-                g[k],
-                y[k],
-                (prev - end) * edges[k].sign,
-                omega,
-                &mut stats,
-            );
+            flows[self.edges[path.last].link] = self.flows[path.last];
             first = path.last + 1;
         }
-        for (j, parent) in self.parents.iter().enumerate() {
-            let k = first + j;
-            let p = match *parent {
-                Parent::Local(t) => self.heads[t],
-                Parent::Core(t) => heads[t],
-            };
-            let e = &self.edges[k];
-            let q = self.flows[k];
-            let h = p - (withdrawals[e.end] - e.sign * (q - self.y[k])) * self.g[k].recip();
-            self.heads[k] = h;
-            Self::update_flow(
-                &mut self.flows[k],
-                self.g[k],
-                self.y[k],
-                (p - h) * e.sign,
-                omega,
-                &mut stats,
-            );
+    }
+}
+
+struct Trees<'a> {
+    branches: &'a [Branch],
+    coefficients: Coefficients,
+    previous: Vec<f64>,
+    target: Vec<f64>,
+}
+
+impl<'a> Trees<'a> {
+    fn new(branches: &'a [Branch], network: &Network, state: &SolverState) -> Option<Self> {
+        let links = branches.iter().rev().map(|b| b.link);
+        Some(Self {
+            branches,
+            coefficients: Coefficients::new(network, state, links.clone())?,
+            previous: links.map(|i| state.flows[i]).collect(),
+            target: vec![0.; branches.len()],
+        })
+    }
+
+    // The first iteration is always undamped. Branch flows reach the
+    // subtree demand in that iteration and stay there for this report.
+    fn set_demands(&mut self, withdrawals: &[f64]) -> IterationStatistics {
+        let mut stats = IterationStatistics::default();
+        for ((b, q), &before) in self
+            .branches
+            .iter()
+            .rev()
+            .zip(&mut self.target)
+            .zip(&self.previous)
+        {
+            *q = withdrawals[b.child] * b.sign;
+            let dq = (*q - before).abs();
+            stats.sum_dq += dq;
+            stats.max_dq = stats.max_dq.max(dq);
+            stats.sum_q += q.abs();
         }
-        self.stats = stats;
+        stats
+    }
+
+    fn recover(
+        &mut self,
+        state: &SolverState,
+        heads: &mut [f64],
+        flows: &mut [f64],
+        iterations: usize,
+    ) -> Option<()> {
+        // Match the operating point at the start of the final iteration.
+        let initial = if iterations == 1 {
+            &self.previous
+        } else {
+            &self.target
+        };
+        let c = &mut self.coefficients;
+        if !c.evaluate(state, initial) {
+            return None;
+        }
+        for (i, b) in self.branches.iter().rev().enumerate() {
+            let q = self.target[i];
+            heads[b.child] =
+                heads[b.parent] - b.sign * (q - (initial[i] - c.y[i])) * c.g[i].recip();
+            flows[b.link] = q;
+        }
+        std::mem::swap(&mut self.previous, &mut self.target);
+        Some(())
     }
 }
 
 struct PathBlocks {
     blocks: Vec<Block>,
-    // Location of each path in the original matrix assembly order.
     order: Vec<(usize, usize)>,
+    workers: usize,
 }
 
 impl Reduction {
-    fn blocks(&self, network: &Network, state: &SolverState) -> Option<PathBlocks> {
+    fn blocks(&self, network: &Network, state: &SolverState, workers: usize) -> Option<PathBlocks> {
+        if self.paths.is_empty() {
+            return None;
+        }
         let mut blocks = Vec::new();
-        let mut owner = vec![None; state.heads.len()];
-
         let mut begin = 0;
         let mut order = vec![(0, 0); self.paths.len()];
         // Give the inner loops predictable trip counts, while retaining
@@ -242,13 +285,7 @@ impl Reduction {
             }
             let idx = blocks.len() - 1;
             let b = &mut blocks[idx];
-            for k in begin..=path.last {
-                let e = &self.segments[k];
-                if k != path.last {
-                    owner[e.end] = Some((idx, b.edges.len()));
-                }
-                b.edges.push(*e);
-            }
+            b.edges.extend_from_slice(&self.segments[begin..=path.last]);
             order[i] = (idx, b.paths.len());
             b.paths.push(LocalPath {
                 start: path.start,
@@ -259,53 +296,50 @@ impl Reduction {
                 demand: 0.,
             });
         }
-        if blocks.is_empty() {
-            return None;
-        }
-        // Walk from roots to leaves. A branch attached to a path interior
-        // or to another branch must follow its parent in the same block.
-        // Branches rooted at a retained node can read its global head.
-        for (j, e) in self.branches.iter().rev().enumerate() {
-            let (idx, parent) = match owner[e.parent] {
-                Some((idx, t)) => (idx, Parent::Local(t)),
-                None => (j % blocks.len(), Parent::Core(e.parent)),
-            };
-            let b = &mut blocks[idx];
-            owner[e.child] = Some((idx, b.edges.len()));
-            b.parents.push(parent);
-            b.edges.push(Segment {
-                link: e.link,
-                end: e.child,
-                sign: e.sign,
-            });
-        }
         for b in &mut blocks {
-            b.prepare(network, state)?;
+            let links = b.edges.iter().map(|e| e.link);
+            b.coefficients = Coefficients::new(network, state, links.clone())?;
+            b.flows = links.map(|i| state.flows[i]).collect();
+            b.withdrawn.resize(b.edges.len(), 0.);
+            b.prefix.resize(b.edges.len(), [0.; 2]);
         }
-        Some(PathBlocks { blocks, order })
+        let workers = if workers > 1 {
+            let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+            workers.min(blocks.len()).min(available)
+        } else {
+            1
+        };
+        Some(PathBlocks {
+            blocks,
+            order,
+            workers,
+        })
     }
 
     fn ordered_step(
         &self,
-        w: &mut super::Workspace<f64>,
+        w: &mut Workspace<f64>,
         groups: &mut PathBlocks,
         state: &SolverState,
         heads: &mut [f64],
         options: &SimulationOptions,
-        multi: bool,
-    ) -> Option<()> {
-        let PathBlocks { blocks, order } = groups;
+        branches: IterationStatistics,
+    ) -> Option<usize> {
+        let PathBlocks {
+            blocks,
+            order,
+            workers,
+        } = groups;
+        let multi = *workers > 1;
         let mut damping = Damping::new();
-
-        for _ in 0..options.max_trials {
+        for b in blocks.iter_mut() {
+            b.set_demands(&w.withdrawals);
+        }
+        for iteration in 1..=options.max_trials {
             let good = if multi {
-                blocks
-                    .par_iter_mut()
-                    .all(|b| b.linearize(&w.withdrawals, state))
+                blocks.par_iter_mut().all(|b| b.linearize(state))
             } else {
-                blocks
-                    .iter_mut()
-                    .all(|b| b.linearize(&w.withdrawals, state))
+                blocks.iter_mut().all(|b| b.linearize(state))
             };
             if !good {
                 return None;
@@ -321,23 +355,28 @@ impl Reduction {
             if multi {
                 blocks
                     .par_iter_mut()
-                    .for_each(|b| b.update(&w.withdrawals, heads, damping.factor));
+                    .for_each(|b| b.update(heads, damping.factor));
             } else {
                 for b in blocks.iter_mut() {
-                    b.update(&w.withdrawals, heads, damping.factor);
+                    b.update(heads, damping.factor);
                 }
             }
-            // Combine block sums in a fixed order, independent of scheduling.
+            // Fixed reduction order keeps results independent of scheduling.
             let mut stats = IterationStatistics::default();
             for b in blocks.iter() {
                 stats.sum_q += b.stats.sum_q;
                 stats.sum_dq += b.stats.sum_dq;
                 stats.max_dq = stats.max_dq.max(b.stats.max_dq);
             }
+            stats.sum_q += branches.sum_q;
+            if iteration == 1 {
+                stats.sum_dq += branches.sum_dq;
+                stats.max_dq = stats.max_dq.max(branches.max_dq);
+            }
             let rel = stats.relative_change(options);
             damping.update(rel, options);
             if stats.converged(rel, options) {
-                return Some(());
+                return Some(iteration);
             }
         }
         None
@@ -356,62 +395,49 @@ impl SolvePlan {
         workers: usize,
     ) -> Option<()> {
         let r = self.reduction.as_ref()?;
-        let mut groups = r.blocks(network, state)?;
-        let workers = if workers > 1 {
-            let available = std::thread::available_parallelism().map_or(1, |n| n.get());
-            workers.min(groups.blocks.len()).min(available)
-        } else {
-            1
-        };
-        let multi = workers > 1;
+        let mut groups = r.blocks(network, state, workers)?;
+        let workers = groups.workers;
         let mut run = || {
             let mut buf = None;
             let mut heads = state.heads.clone();
+            let mut flows = state.flows.clone();
+            let mut trees = Trees::new(&r.branches, network, state)?;
+            let mut demands = vec![0.; heads.len()];
             let options = &network.options;
             let qs = options.flow_units.per_cfs();
             let hs = options.unit_system.per_feet();
 
             for step in 0..results.heads.len() {
-                let demands = &mut results.demands[step];
                 patterns.apply_to(
                     &mut heads,
-                    demands,
+                    &mut demands,
                     network,
                     step * options.time_options.report_timestep,
                 );
                 let w = r.prepare(&mut buf, heads.len(), |i| demands[i]);
-                r.ordered_step(w, &mut groups, state, &mut heads, options, multi)?;
-                let last = step + 1 == results.heads.len();
-                let f = &mut results.flows[step];
-                let h = &mut results.heads[step];
-                for (dest, &x) in h.iter_mut().zip(&heads) {
-                    *dest = x * hs;
-                }
+                let branches = trees.set_demands(&w.withdrawals);
+                let iterations =
+                    r.ordered_step(w, &mut groups, state, &mut heads, options, branches)?;
                 for b in &groups.blocks {
-                    for ((e, &q), &v) in b.edges.iter().zip(&b.flows).zip(&b.heads) {
-                        f[e.link] = q * qs;
-                        h[e.end] = v * hs;
-                    }
+                    b.recover(&mut heads, &mut flows);
                 }
-                if last {
-                    state.demands.copy_from_slice(demands);
-                    state.heads.copy_from_slice(&heads);
-                    for b in &groups.blocks {
-                        for ((e, &q), &v) in b.edges.iter().zip(&b.flows).zip(&b.heads) {
-                            state.flows[e.link] = q;
-                            state.heads[e.end] = v;
-                        }
-                    }
+                trees.recover(state, &mut heads, &mut flows, iterations)?;
+                for (out, &x) in results.flows[step].iter_mut().zip(&flows) {
+                    *out = x * qs;
                 }
-                for d in demands {
-                    *d *= qs;
+                for (out, &x) in results.heads[step].iter_mut().zip(&heads) {
+                    *out = x * hs;
+                }
+                for (out, &x) in results.demands[step].iter_mut().zip(&demands) {
+                    *out = x * qs;
                 }
             }
+            state.flows = flows;
+            state.heads = heads;
+            state.demands = demands;
             Some(())
         };
-        if multi {
-            // Build one pool for the entire series. A failed pool creation
-            // leaves the caller free to use the ordinary sequential solver.
+        if workers > 1 {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
                 .build()

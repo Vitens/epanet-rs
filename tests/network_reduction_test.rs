@@ -253,3 +253,19 @@ fn ordered_workers_fall_back_to_sequential_tank_and_control_updates() {
     let net = Network::from_file("tests/2tanks-controls.inp").unwrap();
     check_ordered(&net);
 }
+
+#[test]
+fn first_iteration_uses_previous_flows_for_branch_head_loss() {
+    // Force acceptance of the first Newton update. The new flow in a
+    // dead end already equals its demand, but this iteration's head loss
+    // was linearized at the flow entering the step.
+    let mut net = network_with_paths_and_branches();
+    net.options.max_trials = 1;
+    net.options.accuracy = 1e9;
+    let reports = check_ordered(&net);
+    compare_to_full(&net, &reports, false, [1e-5, 1e-6, 0.0]);
+    for (flows, demands) in reports.flows.iter().zip(&reports.demands) {
+        // The last pipe is the sole supply of junction 321.
+        assert_eq!(flows.last().unwrap().abs(), demands[321]);
+    }
+}
