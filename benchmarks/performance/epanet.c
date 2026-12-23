@@ -1,6 +1,9 @@
 // Hydraulic timing for the EPANET 2.3.5 toolkit. Run in a writable scratch
 // directory because EN_createproject briefly creates temporary file names.
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,12 +13,17 @@
 
 static uint64_t now_ns(void)
 {
+#ifdef __APPLE__
+    // CLOCK_MONOTONIC rounds to microseconds on macOS, as long as some small solves.
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts)) {
         perror("clock_gettime");
         exit(1);
     }
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
+#endif
 }
 
 static void checked(int code, const char *call)
@@ -31,20 +39,14 @@ static void checked(int code, const char *call)
 
 static void usage(void)
 {
-    fprintf(stderr, "Usage: epanet INPUT [--no-collect | --dump PATH]\n");
+    fprintf(stderr, "Usage: epanet INPUT [--no-collect | --dump PATH] [--raw] [--repeat N]\n");
     exit(2);
 }
 
-int main(int argc, char **argv)
+static int run(const char *input, int collect, const char *dump, int raw)
 {
-    int collect = 1;
-    const char *dump = NULL;
-    if (argc == 3 && !strcmp(argv[2], "--no-collect")) collect = 0;
-    else if (argc == 4 && !strcmp(argv[2], "--dump")) dump = argv[3];
-    else if (argc != 2) usage();
-
     EN_Project p;
-    int version, nodes, links;
+    int version, nodes, links, fixed, warning = 0;
     long duration, interval, start;
     CHECK(EN_getversion(&version));
     if (version != 20305) {
@@ -54,17 +56,20 @@ int main(int argc, char **argv)
     CHECK(EN_createproject(&p));
 
     uint64_t t = now_ns();
-    CHECK(EN_open(p, argv[1], "/dev/null", ""));
+    CHECK(EN_open(p, input, "/dev/null", ""));
     uint64_t load = now_ns() - t;
 
     CHECK(EN_setstatusreport(p, EN_NO_REPORT));
     CHECK(EN_getcount(p, EN_NODECOUNT, &nodes));
     CHECK(EN_getcount(p, EN_LINKCOUNT, &links));
+    CHECK(EN_getcount(p, EN_TANKCOUNT, &fixed));
     CHECK(EN_gettimeparam(p, EN_DURATION, &duration));
     CHECK(EN_gettimeparam(p, EN_REPORTSTEP, &interval));
     CHECK(EN_gettimeparam(p, EN_REPORTSTART, &start));
-    if (start != 0 || interval <= 0 || duration < 0 || duration % interval ||
-        nodes <= 0 || links <= 0) {
+    // Raw hydraulic reports start at zero even if the output file requests a
+    // later start or a time statistic. The Rust API returns these same rows.
+    if (interval <= 0 || duration < 0 || nodes <= 0 || links <= 0 ||
+        (!raw && (start != 0 || duration % interval))) {
         fprintf(stderr, "Invalid dimensions or incompatible report schedule\n");
         return 1;
     }
@@ -91,7 +96,17 @@ int main(int argc, char **argv)
     size_t count = 0;
     long elapsed, step;
     do {
-        CHECK(EN_runH(p, &elapsed));
+        int code = EN_runH(p, &elapsed);
+        if (raw && code > 0 && code <= 6) {
+            warning |= 1 << (code - 1);
+        } else {
+            checked(code, "EN_runH");
+        }
+        // Tanks, controls and smaller hydraulic steps can create extra events.
+        if (raw && elapsed % interval != 0) {
+            CHECK(EN_nextH(p, &step));
+            continue;
+        }
         if (count >= periods || elapsed != (long)count * interval) {
             fprintf(stderr, "Expected one hydraulic step per report at %ld s\n",
                     (long)count * interval);
@@ -125,7 +140,31 @@ int main(int argc, char **argv)
         }
     }
     free(results);
-    printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %d %d %zu\n",
+    printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %d %d %zu",
            load, init, solve, nodes, links, count);
+    if (raw) printf(" %d %d", nodes - fixed, warning);
+    putchar('\n');
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    int collect = 1, raw = 0;
+    long repeats = 1;
+    const char *dump = NULL;
+    if (argc < 2) usage();
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--no-collect")) collect = 0;
+        else if (!strcmp(argv[i], "--raw")) raw = 1;
+        else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
+        else if (!strcmp(argv[i], "--repeat") && i + 1 < argc) {
+            char *end;
+            repeats = strtol(argv[++i], &end, 10);
+            if (*end || repeats < 1) usage();
+        } else usage();
+    }
+    if (dump && (!collect || repeats != 1)) usage();
+    for (long i = 0; i < repeats; i++)
+        if (run(argv[1], collect, dump, raw)) return 1;
     return 0;
 }

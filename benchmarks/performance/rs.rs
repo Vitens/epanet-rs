@@ -11,10 +11,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Historical commits predate the optional ordered worker API.
     #[cfg(ordered)]
     let mut workers = None;
+    let mut repeats: usize = 1;
+    let mut all_steps = false;
     let mut dump = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--parallel" => parallel = true,
+            "--all-steps" => all_steps = true,
+            "--repeat" => repeats = args.next().ok_or("missing repeat count")?.parse()?,
             #[cfg(ordered)]
             "--ordered-threads" => {
                 workers = Some(args.next().ok_or("missing worker count")?.parse()?)
@@ -24,9 +28,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if repeats == 0 || (repeats > 1 && dump.is_some()) {
+        return Err("expected positive repeats and a single run when dumping".into());
+    }
+    for _ in 0..repeats {
+        run(
+            &input,
+            parallel,
+            all_steps,
+            dump.as_deref(),
+            #[cfg(ordered)]
+            workers,
+        )?;
+    }
+    Ok(())
+}
+
+fn run(
+    input: &str,
+    parallel: bool,
+    all_steps: bool,
+    dump: Option<&str>,
+    #[cfg(ordered)] workers: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
-    let mut simulation = Simulation::from_file(&input)?;
+    let mut simulation = Simulation::from_file(input)?;
     let loaded = Instant::now();
+    if all_steps {
+        simulation.skip_timesteps = false;
+    }
     simulation.initialize_hydraulics()?;
     let initialized = Instant::now();
     #[cfg(not(ordered))]
