@@ -264,20 +264,38 @@ impl SimplicialPlan {
         let mut start = 0;
         for (k, row) in self.rows.iter().enumerate() {
             let mut d = values[row.diagonal as usize];
-            for &(j, p) in &self.input[begin..row.end_input as usize] {
-                work[j as usize] = 0.0 + values[p as usize];
-            }
-            for step in &self.steps[start..row.end_steps as usize] {
-                let j = step.column as usize;
-                let col = step.start as usize;
-                let pos = step.target as usize;
-                let lkj = work[j] * factor[col];
-                work[j] = 0.0;
-                for (&i, &lij) in self.indices[col + 1..pos].iter().zip(&factor[col + 1..pos]) {
-                    work[i as usize] -= lij * lkj;
-                }
+            let mut y = rhs[perm[k]];
+            if row.end_steps as usize == start + 1 {
+                // A row with one predecessor cannot have fill-in. Its
+                // only off-diagonal is directly available in the input.
+                let step = &self.steps[start];
+                let lkj =
+                    (0.0 + values[self.input[begin].1 as usize]) * factor[step.start as usize];
+                factor[step.target as usize] = lkj;
                 d -= lkj * lkj;
-                factor[pos] = lkj;
+                y -= lkj * x[step.column as usize];
+            } else if row.end_steps as usize != start {
+                for &(j, p) in &self.input[begin..row.end_input as usize] {
+                    work[j as usize] = 0.0 + values[p as usize];
+                }
+                for step in &self.steps[start..row.end_steps as usize] {
+                    let j = step.column as usize;
+                    let col = step.start as usize;
+                    let pos = step.target as usize;
+                    let lkj = work[j] * factor[col];
+                    work[j] = 0.0;
+                    for t in col + 1..pos {
+                        work[self.indices[t] as usize] -= factor[t] * lkj;
+                    }
+                    d -= lkj * lkj;
+                    factor[pos] = lkj;
+                }
+                y = LinearSolver::forward_row(
+                    &self.forward[start..row.end_steps as usize],
+                    factor,
+                    x,
+                    y,
+                );
             }
             // All touched work entries have been consumed and cleared.
             // A retry after grounding a node can reuse this scratch.
@@ -288,12 +306,7 @@ impl SimplicialPlan {
             // the forward solve into factorization while the row is hot.
             let inv = d.sqrt().recip();
             factor[self.columns[k] as usize] = inv;
-            x[k] = LinearSolver::forward_row(
-                &self.forward[start..row.end_steps as usize],
-                factor,
-                x,
-                rhs[perm[k]],
-            ) * inv;
+            x[k] = y * inv;
             begin = row.end_input as usize;
             start = row.end_steps as usize;
         }

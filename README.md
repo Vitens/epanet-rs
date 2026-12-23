@@ -18,7 +18,7 @@ Modern applications of the EPANET solver, such as monte-carlo simulations, leak 
 
 `epanet-rs` is a modern reimplementation of the EPANET2 hydraulic solver written in Rust, designed to preserve the original algorithms and numerical behavior while enabling safer memory management, improved maintainability, and performance optimizations through multi-threading and SIMD acceleration.  
 
-`epanet-rs` runs about as fast as the original EPANET2_3 solver in sequential mode, and up to 5 times faster in parallel mode for extended period simulations for supported networks (no tanks/controls)!
+`epanet-rs` runs up to 2.5 times as fast as the original EPANET2_3 solver in sequential mode, and up to 6 times faster in parallel mode for extended period simulations for supported networks (no tanks/controls)!
 
 ## Design Goals
 
