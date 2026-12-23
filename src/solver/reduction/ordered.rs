@@ -7,7 +7,6 @@ use super::{
 use crate::model::options::SimulationOptions;
 use crate::model::pipe::FixedPipes;
 use crate::solver::hydraulicsolver::{Damping, IterationStatistics};
-use crate::solver::lanes::Lanes;
 use crate::solver::result::SolverResult;
 use crate::solver::state::PatternPlan;
 use rayon::prelude::*;
@@ -25,10 +24,10 @@ struct LocalPath {
 
 #[derive(Default)]
 struct Coefficients {
-    g: Vec<f64>,
-    y: Vec<f64>,
+    // Drop in the original link direction is gradient * Q_new - offset.
+    gradient: Vec<f64>,
+    offset: Vec<f64>,
     pipes: FixedPipes,
-    linear: Vec<usize>,
     other: Vec<(usize, PassiveLink, usize)>,
 }
 
@@ -40,8 +39,8 @@ impl Coefficients {
     ) -> Option<Self> {
         let n = links.len();
         let mut batch = Self {
-            g: vec![0.; n],
-            y: vec![0.; n],
+            gradient: vec![0.; n],
+            offset: vec![0.; n],
             ..Self::default()
         };
         let visc = network.options.kinematic_viscosity();
@@ -59,8 +58,7 @@ impl Coefficients {
             } else if let PassiveLink::Throttle(p) = loss
                 && let Some(gradient) = p.constant_gradient(state.statuses[i], state.settings[i])
             {
-                batch.g[k] = gradient.recip();
-                batch.linear.push(k);
+                batch.gradient[k] = gradient;
             } else {
                 batch.other.push((k, loss, i));
             }
@@ -70,21 +68,21 @@ impl Coefficients {
     }
 
     fn evaluate(&mut self, state: &SolverState, flows: &[f64]) -> bool {
-        self.pipes.eval(flows, &mut self.g, &mut self.y);
-        for &i in &self.linear {
-            self.y[i] = flows[i];
-        }
+        self.pipes
+            .linearize(flows, &mut self.gradient, &mut self.offset);
         for &(i, loss, link) in &self.other {
-            (self.g[i], self.y[i]) = loss.coefficients(
+            let (inv, correction) = loss.coefficients(
                 flows[i],
                 state.resistances[link],
                 state.settings[link],
                 state.statuses[link],
             );
+            self.gradient[i] = inv.recip();
+            self.offset[i] = (flows[i] - correction) * self.gradient[i];
         }
-        self.g
-            .iter()
-            .fold(true, |ok, &x| ok & x.valid_conductance())
+        self.gradient.iter().fold(true, |ok, &x| {
+            ok & (x >= f64::MIN_POSITIVE) & (x <= f64::MIN_POSITIVE.recip())
+        })
     }
 }
 
@@ -122,9 +120,8 @@ impl Block {
         }
         let n = self.prefix.len();
         let edges = &self.edges[..n];
-        let f = &self.flows[..n];
-        let y = &self.coefficients.y[..n];
-        let g = &self.coefficients.g[..n];
+        let offset = &self.coefficients.offset[..n];
+        let gradient = &self.coefficients.gradient[..n];
         let d = &self.withdrawn[..n];
         let mut first = 0;
         for path in &mut self.paths {
@@ -132,9 +129,9 @@ impl Block {
             // After segment k, the cumulative head drop is Q_in * r - s.
             let (mut r, mut s) = (0., 0.);
             for k in first..=path.last {
-                let res = g[k].recip();
+                let res = gradient[k];
                 r += res;
-                s += (d[k] + edges[k].sign * (f[k] - y[k])) * res;
+                s += d[k] * res + edges[k].sign * offset[k];
                 self.prefix[k] = [r, s];
             }
             path.conductance = r.recip();
@@ -244,8 +241,7 @@ impl<'a> Trees<'a> {
         }
         for (i, b) in self.branches.iter().rev().enumerate() {
             let q = self.target[i];
-            heads[b.child] =
-                heads[b.parent] - b.sign * (q - (initial[i] - c.y[i])) * c.g[i].recip();
+            heads[b.child] = heads[b.parent] - b.sign * (q * c.gradient[i] - c.offset[i]);
             flows[b.link] = q;
         }
         std::mem::swap(&mut self.previous, &mut self.target);

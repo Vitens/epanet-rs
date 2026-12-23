@@ -345,7 +345,6 @@ struct OpenPipe {
     roughness: f64,
     resistance: f64,
     linear: f64,
-    inverse: f64,
     laminar_max: f64,
     turbulent_min: f64,
 }
@@ -353,14 +352,16 @@ struct OpenPipe {
 impl OpenPipe {
     #[inline(always)]
     fn turbulent(&self, flow: f64) -> (f64, f64) {
-        let p = PipeLoss {
-            viscosity_diameter: self.scale,
-            scaled_roughness: self.roughness,
-            minor_loss: 0.0,
-            headloss_formula: HeadlossFormula::DarcyWeisbach,
-            check_valve: false,
-        };
-        p.nonlinear(flow, self.resistance, true)
+        let a = flow.abs();
+        // With f = 1/y², the turbulent gradient is R |Q| f (2 + |Q| f'/f).
+        // Cancel the flow in f' before the division. The friction factor
+        // uses the same power and logarithm as dw_friction_factor.
+        let t = A8 / fastapprox::fast::pow((a / self.scale) as f32, 0.9) as f64;
+        let z = self.roughness + t;
+        let y = A9 * fastapprox::fast::ln(z as f32) as f64;
+        let slope = self.resistance * a / (y * y);
+        let grad = slope * (2.0 + 1.8 * A9 * t / (z * y));
+        (grad, flow * (grad - slope))
     }
 }
 
@@ -395,7 +396,6 @@ impl FixedPipes {
                 roughness: pipe.scaled_roughness,
                 resistance,
                 linear,
-                inverse: linear.recip(),
                 laminar_max: A2 * scale,
                 turbulent_min,
             });
@@ -408,18 +408,20 @@ impl FixedPipes {
         }
     }
 
-    pub(crate) fn eval(&self, flow: &[f64], g: &mut [f64], y: &mut [f64]) {
-        const BLOCK: usize = 256;
+    /// Linearized drop = gradient * Q_new - offset. Paths sum these
+    /// terms directly, so no reciprocal is needed per open pipe.
+    pub(crate) fn linearize(&self, flow: &[f64], gradient: &mut [f64], offset: &mut [f64]) {
+        const BLOCK: usize = u8::MAX as usize + 1;
         let mut transition = [0u8; BLOCK];
         let mut turbulent = [0u8; BLOCK];
         for (block, coefficients) in self.pipes.chunks(BLOCK).zip(self.transition.chunks(BLOCK)) {
             let (mut n_transition, mut n_turbulent) = (0, 0);
             for (j, p) in block.iter().enumerate() {
                 let q = flow[p.index];
-                // Write the cheap laminar result during classification. Keep
-                // the multiply and divide for the scalar law's rounding.
-                g[p.index] = p.inverse;
-                y[p.index] = q * p.linear / p.linear;
+                // For laminar flow the linearized law goes through the origin.
+                // Only the two nonlinear regimes need to overwrite it.
+                gradient[p.index] = p.linear;
+                offset[p.index] = 0.;
                 let laminar = q.abs() <= p.laminar_max;
                 let high = q.abs() >= p.turbulent_min;
                 // Both writes go to free slots. Advance only the queue
@@ -433,11 +435,15 @@ impl FixedPipes {
                 let p = &block[id as usize];
                 let q = flow[p.index];
                 let a = q.abs();
-                let (f, d) = PipeLoss::transitional(a, p.scale, coefficients[id as usize]);
+                let [x1, x2, x3, x4] = coefficients[id as usize];
+                let r = a / p.laminar_max;
+                let f = x1 + r * (x2 + r * (x3 + r * x4));
+                // d = |Q| df/d|Q| = r df/dr for the transition polynomial.
+                let d = r * (x2 + r * (2. * x3 + r * 3. * x4));
                 let r1 = f * p.resistance;
-                let grad = 2.0 * r1 * a + d * p.resistance * a.powi(2);
-                g[p.index] = grad.recip();
-                y[p.index] = r1 * a * q / grad;
+                let grad = p.resistance * a * (2. * f + d);
+                gradient[p.index] = grad;
+                offset[p.index] = q * (grad - r1 * a);
             }
             const WIDTH: usize = 4;
             let mut chunks = turbulent[..n_turbulent].chunks_exact(WIDTH);
@@ -452,16 +458,18 @@ impl FixedPipes {
                 }
                 for j in 0..WIDTH {
                     let i = input[j].0.index;
-                    (g[i], y[i]) = out[j];
+                    (gradient[i], offset[i]) = out[j];
                 }
             }
             for &id in chunks.remainder() {
                 let p = &block[id as usize];
-                (g[p.index], y[p.index]) = p.turbulent(flow[p.index]);
+                (gradient[p.index], offset[p.index]) = p.turbulent(flow[p.index]);
             }
         }
         for &(i, p, r) in &self.scalar {
-            (g[i], y[i]) = p.dw_coefficients(flow[i], r);
+            let (inv, off) = p.dw_coefficients(flow[i], r);
+            gradient[i] = inv.recip();
+            offset[i] = (flow[i] - off) * gradient[i];
         }
     }
 }
@@ -593,17 +601,22 @@ mod tests {
                 };
                 expected[i] = p.coefficients(flows[i], r, LinkStatus::Open);
             }
-            prepared.eval(&flows, &mut g, &mut y);
+            prepared.linearize(&flows, &mut g, &mut y);
             for i in 0..n {
-                assert_eq!(
-                    g[i].to_bits(),
-                    expected[i].0.to_bits(),
-                    "gradient for link {i}"
-                );
-                assert_eq!(
-                    y[i].to_bits(),
-                    expected[i].1.to_bits(),
-                    "offset for link {i}"
+                let (inv, correction) = expected[i];
+                if i % 2 != 0 {
+                    assert_eq!((g[i], y[i]), (0., 0.));
+                    continue;
+                }
+                // Compare both the tangent and its value at the operating
+                // point, accounting for the inverse representation of the
+                // scalar law and the order of floating-point calculations.
+                let loss = flows[i] * g[i] - y[i];
+                let expected_loss = correction / inv;
+                assert!((g[i] * inv - 1.).abs() < 1e-13, "gradient for link {i}");
+                assert!(
+                    (loss - expected_loss).abs() <= 1e-13 * expected_loss.abs(),
+                    "head loss for link {i}"
                 );
             }
         }
