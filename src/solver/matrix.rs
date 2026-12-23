@@ -1,8 +1,8 @@
 //! Sparsity pattern, CSC indexing and AMD ordering helpers for the Jacobian matrix.
 
 use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::sparse::SymbolicSparseColMat;
 use faer::sparse::linalg::amd;
-use faer::sparse::{SparseColMat, SymbolicSparseColMat, Triplet};
 
 use crate::model::network::Network;
 use crate::model::node::NodeType;
@@ -51,31 +51,58 @@ pub fn build_sparsity_pattern(
 ) -> SymbolicSparseColMat<usize> {
     let n_unknowns = node_to_unknown.iter().filter(|&x| x.is_some()).count();
 
-    let mut triplets = Vec::with_capacity(3 * network.links.len());
+    let edges = network.links.iter().filter_map(|link| {
+        let u = node_to_unknown[link.start_node]?;
+        let v = node_to_unknown[link.end_node]?;
+        (u != v).then_some((u.min(v), u.max(v)))
+    });
+    lower_pattern(n_unknowns, edges)
+}
 
-    for link in network.links.iter() {
-        let u = node_to_unknown[link.start_node];
-        let v = node_to_unknown[link.end_node];
-        if let Some(i) = u {
-            triplets.push(Triplet::new(i, i, 0.0));
-        }
-        if let Some(j) = v {
-            triplets.push(Triplet::new(j, j, 0.0));
-        }
-        if let (Some(i), Some(j)) = (u, v) {
-            let (row, col) = if i >= j { (i, j) } else { (j, i) };
-            triplets.push(Triplet::new(row, col, 0.0));
-        }
+fn lower_pattern(
+    n_unknowns: usize,
+    edges: impl Iterator<Item = (usize, usize)> + Clone,
+) -> SymbolicSparseColMat<usize> {
+    // Count lower-triangular entries per column. Every unknown has a
+    // diagonal, even an isolated junction that may need to be grounded.
+    let mut next = vec![1; n_unknowns];
+    for (col, _) in edges.clone() {
+        next[col] += 1;
+    }
+    let mut nnz = 0;
+    for count in &mut next {
+        let start = nnz;
+        nnz += *count;
+        *count = start;
+    }
+    let mut rows = vec![0; nnz];
+    for (col, pos) in next.iter_mut().enumerate() {
+        rows[*pos] = col;
+        *pos += 1;
+    }
+    for (col, row) in edges {
+        rows[next[col]] = row;
+        next[col] += 1;
     }
 
-    for u in node_to_unknown.iter().flatten() {
-        triplets.push(Triplet::new(*u, *u, 0.0));
+    // Sort only within each column and coalesce parallel links in place.
+    let mut col_ptr = Vec::with_capacity(n_unknowns + 1);
+    let mut start = 0;
+    let mut write = 0;
+    for end in next {
+        col_ptr.push(write);
+        rows[start + 1..end].sort_unstable();
+        for read in start..end {
+            if read == start || rows[read] != rows[write - 1] {
+                rows[write] = rows[read];
+                write += 1;
+            }
+        }
+        start = end;
     }
-
-    let sparsity_matrix =
-        SparseColMat::try_new_from_triplets(n_unknowns, n_unknowns, &triplets).unwrap();
-
-    sparsity_matrix.symbolic().to_owned().unwrap()
+    col_ptr.push(write);
+    rows.truncate(write);
+    SymbolicSparseColMat::new_checked(n_unknowns, n_unknowns, col_ptr, None, rows)
 }
 
 /// Build global unknown-numbering map
@@ -168,4 +195,17 @@ pub fn compute_amd_permutation(
     }
 
     perm_fwd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_links_share_a_slot_and_isolated_unknowns_keep_their_diagonal() {
+        let edges = [(0, 3), (0, 2), (1, 3), (0, 2), (1, 3), (0, 3)];
+        let pattern = lower_pattern(5, edges.into_iter());
+        assert_eq!(pattern.col_ptr(), &[0, 3, 5, 6, 7, 8]);
+        assert_eq!(pattern.row_idx(), &[0, 2, 3, 1, 3, 2, 3, 4]);
+    }
 }
