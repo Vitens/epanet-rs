@@ -182,7 +182,7 @@ impl HydraulicSolver {
             rhs.fill(0.0);
 
             if network.contains_pressure_control_valve {
-                self.calculate_excess_flows(network, state, excess_flows);
+                Self::calculate_excess_flows(network, state, plan, excess_flows);
             }
 
             self.assemble_prepared(
@@ -304,25 +304,27 @@ impl HydraulicSolver {
     }
 
     fn calculate_excess_flows(
-        &self,
         network: &Network,
         state: &SolverState,
+        plan: &SolvePlan,
         excess_flows: &mut [Cfs],
     ) {
-        for (i, emitter_flow) in state.emitter_flows.iter().enumerate() {
-            excess_flows[i] = -emitter_flow;
+        let demands = if network.options.demand_model == DemandModel::PDA {
+            &state.demand_flows
+        } else {
+            &state.demands
+        };
+        for ((excess, &emitter), &demand) in excess_flows
+            .iter_mut()
+            .zip(&state.emitter_flows)
+            .zip(demands)
+        {
+            *excess = -emitter - demand;
         }
-        for (i, demand) in state.demands.iter().enumerate() {
-            if network.options.demand_model == DemandModel::PDA {
-                excess_flows[i] -= state.demand_flows[i];
-            } else {
-                excess_flows[i] -= demand;
-            }
-        }
-        for (i, link) in network.links.iter().enumerate() {
-            let q = state.flows[i];
-            excess_flows[link.start_node] -= q;
-            excess_flows[link.end_node] += q;
+        // The plan holds both endpoint indices without the full link data.
+        for (link, &q) in plan.endpoints.iter().zip(&state.flows) {
+            excess_flows[link.start] -= q;
+            excess_flows[link.end] += q;
         }
     }
 
