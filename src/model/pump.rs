@@ -1,7 +1,7 @@
 //! `Pump` link: head-flow behaviour derived from a head curve or a fixed design point.
 
 use crate::constants::*;
-use crate::model::curve::HeadCurve;
+use crate::model::curve::{HeadCurve, HeadCurveType};
 use crate::model::link::{LinkCoefficients, LinkStatus, LinkTrait};
 use crate::model::options::SimulationOptions;
 use crate::model::units::UnitConversion;
@@ -40,11 +40,20 @@ impl LinkTrait for Pump {
             return LinkCoefficients::simple(1.0 / BIG_VALUE, q);
         }
 
-        // Prevent negative flow using a barrier function (similar to check_valve)
+        // A reverse trial flow must still include the pump's shutoff head.
+        // Otherwise an open pump lifting water can get stuck at near-zero flow.
         if q < 0.0 {
+            let shutoff = self.head_curve.as_ref().map_or(0.0, |curve| {
+                let head = match curve.curve_type {
+                    // A custom curve's first point can be at a nonzero flow.
+                    HeadCurveType::Custom => curve.coefficients(0.0).0,
+                    _ => curve.statistics.h_shutoff,
+                };
+                head * setting.powi(2)
+            });
             let a = BIG_VALUE * q;
             let b = (a * a + CV_HEAD_EPSILON).sqrt();
-            let hloss = (a - b) * 0.5;
+            let hloss = (a - b) * 0.5 - shutoff;
             let hgrad = BIG_VALUE * (1.0 - a / b) * 0.5;
             return LinkCoefficients::simple(1.0 / hgrad, hloss / hgrad);
         }
