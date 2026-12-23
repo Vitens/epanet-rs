@@ -2,6 +2,8 @@
 
 [Eight-page performance report](../../output/pdf/EPANET-RS-performance.pdf) · [Single-thread results](ordered/serial/README.md) · [Worker counts and GPU experiment](ordered/README.md)
 
+The [Agadir1 study](agadir/README.md) covers two later improvements for large networks with pressure valves. Ordered solve time fell from 706.40 to 542.00 ms, with all reports inside the strict EPANET tolerance.
+
 The [OWA example suite](examples/README.md) tests how these results carry over to 56 other inputs. On the 50 passing files, the median solve speedup was **1.48× over the original Rust solver** and **0.82× against EPANET 2.3.5**. The [example-network report](../../output/pdf/EPANET-RS-example-networks.pdf) separates steady-state and extended simulations.
 
 On the latest one-day benchmark (`03282bb`), EPANET-RS solved all 97 reports in time order. Median solve time was **89.98 ms on one thread** and **77.20 ms with four workers**. Including reading and initialization, the single-thread median was **120.32 ms**. Both modes returned identical values and passed the numerical comparison with EPANET.
