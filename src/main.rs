@@ -3,9 +3,7 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 
 use simplelog::format_description;
-use simplelog::{
-    ColorChoice, ConfigBuilder, LevelFilter, TermLogger, TerminalMode, debug, error, info,
-};
+use simplelog::{ColorChoice, ConfigBuilder, LevelFilter, TermLogger, TerminalMode, error, info};
 
 use epanet_rs::model::network::Network;
 use epanet_rs::simulation::Simulation;
@@ -169,28 +167,24 @@ fn run_solver(
     print_results: bool,
     quiet: bool,
 ) {
-    let start_time = Instant::now();
-
     if !quiet {
         println!("{}", BANNER.join("\n"));
     }
     info!("Loading network from file: {}", input_file);
 
+    let start_time = Instant::now();
     let mut network = Network::default();
     network.read_file(input_file).unwrap_or_else(|e| {
         error!("Failed to load network: {}", e);
         std::process::exit(1);
     });
-    let end_time = Instant::now();
+    let read_time = start_time.elapsed();
 
     info!(
-        "Loaded network with {} nodes and {} links",
+        "Loaded network with {} nodes and {} links in {:?}",
         network.nodes.len(),
-        network.links.len()
-    );
-    debug!(
-        "Network loaded in {:?}",
-        end_time.duration_since(start_time)
+        network.links.len(),
+        read_time
     );
 
     let start_time = Instant::now();
@@ -201,6 +195,7 @@ fn run_solver(
         std::process::exit(1);
     });
 
+    let initialized = Instant::now();
     let result = if let Some(n) = ordered_threads {
         simulation.solve_hydraulics_ordered(n.get())
     } else {
@@ -210,11 +205,12 @@ fn run_solver(
         error!("Solver failed: {}", e);
         std::process::exit(1);
     });
-    let end_time = Instant::now();
+    let solve_time = initialized.elapsed();
     info!(
-        "Solver finished in {:?}",
-        end_time.duration_since(start_time)
+        "Initialized hydraulics in {:?}",
+        initialized.duration_since(start_time)
     );
+    info!("Solver finished in {:?}", solve_time);
 
     if let Some(output_file) = output_file {
         let start_time = Instant::now();
