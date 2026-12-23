@@ -46,27 +46,15 @@ impl LinkTrait for Valve {
             elevation_downstream,
             ..
         } = *inputs;
-        // if the valve is closed, fixed closed, or XPressure, return a high resistance valve
-        if status == LinkStatus::Closed
-            || status == LinkStatus::TempClosed
-            || status == LinkStatus::FixedClosed
-        {
-            return LinkCoefficients::simple(1.0 / BIG_VALUE, q);
-        }
-
-        // if the valve is open or fixed open, use the minor loss coefficient to compute the coefficients
-        if status == LinkStatus::Open || status == LinkStatus::FixedOpen {
-            let km = 0.02517 * self.minor_loss / self.diameter.powi(4);
-            let (g_inv, y) = self.valve_coefficients(q, km);
+        let loss = ThrottleLoss::new(self);
+        if let Some((g_inv, y)) = loss.fixed_coefficients(q, status) {
             return LinkCoefficients::simple(g_inv, y);
         }
 
         match self.valve_type {
             // Throttle Control Valve (TCV)
             ValveType::TCV => {
-                // Minor loss coefficient is the setting of the valve
-                let km = 0.02517 * setting / self.diameter.powi(4);
-                let (g_inv, y) = self.valve_coefficients(q, km);
+                let (g_inv, y) = loss.active_coefficients(q, setting);
                 LinkCoefficients::simple(g_inv, y)
             }
             // Pressure Breaking Valve (PBV)
@@ -74,12 +62,12 @@ impl LinkTrait for Valve {
             // Positional Control Valve (PCV)
             ValveType::PCV => {
                 let km = self.pcv_minor_loss(setting);
-                let (g_inv, y) = self.valve_coefficients(q, km);
+                let (g_inv, y) = Self::valve_coefficients(q, km);
                 LinkCoefficients::simple(g_inv, y)
             }
             // Flow Control Valve (FCV)
             ValveType::FCV => {
-                let (g_inv, y) = self.valve_coefficients(q, SMALL_VALUE);
+                let (g_inv, y) = Self::valve_coefficients(q, SMALL_VALUE);
                 // if flow is less than the setting, treat as a regular valve (no flow control/restrictions)
                 if q < setting {
                     LinkCoefficients::simple(g_inv, y)
@@ -353,7 +341,8 @@ impl Valve {
         km.min(BIG_VALUE)
     }
     /// Compute the coefficients for throttle control valve with a minor loss coefficient km and flow q
-    fn valve_coefficients(&self, q: f64, km: f64) -> (f64, f64) {
+    #[inline]
+    fn valve_coefficients(q: f64, km: f64) -> (f64, f64) {
         if km > 0.0 {
             let q_abs = q.abs();
             let hgrad = 2.0 * km * q_abs;
@@ -372,6 +361,42 @@ impl Valve {
         else {
             (1.0 / SMALL_VALUE, q)
         }
+    }
+}
+
+/// Geometry used by active throttle valves and by any fully open valve.
+#[derive(Clone, Copy)]
+pub(crate) struct ThrottleLoss {
+    diameter4: f64,
+    open_km: f64,
+}
+
+impl ThrottleLoss {
+    #[inline]
+    pub(crate) fn new(valve: &Valve) -> Self {
+        let diameter4 = valve.diameter.powi(4);
+        Self {
+            diameter4,
+            open_km: 0.02517 * valve.minor_loss / diameter4,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn fixed_coefficients(&self, q: f64, status: LinkStatus) -> Option<(f64, f64)> {
+        match status {
+            LinkStatus::Closed | LinkStatus::TempClosed | LinkStatus::FixedClosed => {
+                Some((1.0 / BIG_VALUE, q))
+            }
+            LinkStatus::Open | LinkStatus::FixedOpen => {
+                Some(Valve::valve_coefficients(q, self.open_km))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn active_coefficients(&self, q: f64, setting: f64) -> (f64, f64) {
+        Valve::valve_coefficients(q, 0.02517 * setting / self.diameter4)
     }
 }
 

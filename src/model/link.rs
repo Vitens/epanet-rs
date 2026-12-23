@@ -3,10 +3,10 @@
 use crate::constants::Q_ZERO;
 use crate::error::InputError;
 use crate::model::options::SimulationOptions;
-use crate::model::pipe::Pipe;
+use crate::model::pipe::{Pipe, PipeLoss};
 use crate::model::pump::Pump;
 use crate::model::units::UnitConversion;
-use crate::model::valve::Valve;
+use crate::model::valve::{ThrottleLoss, Valve, ValveType};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -38,6 +38,42 @@ pub enum LinkType {
     Pipe(Pipe),
     Pump(Pump),
     Valve(Valve),
+}
+
+/// Compact loss data for links whose coefficients only depend on flow,
+/// resistance, setting and status. Rebuild when geometry or viscosity changes.
+#[derive(Clone, Copy)]
+pub(crate) enum PassiveLink {
+    Pipe(PipeLoss),
+    Throttle(ThrottleLoss),
+}
+
+impl PassiveLink {
+    pub(crate) fn new(link: &Link, viscosity: f64) -> Option<Self> {
+        match &link.link_type {
+            LinkType::Pipe(pipe) => Some(Self::Pipe(PipeLoss::new(pipe, viscosity))),
+            LinkType::Valve(valve) if valve.valve_type == ValveType::TCV => {
+                Some(Self::Throttle(ThrottleLoss::new(valve)))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn coefficients(
+        &self,
+        q: f64,
+        resistance: f64,
+        setting: f64,
+        status: LinkStatus,
+    ) -> (f64, f64) {
+        match self {
+            Self::Pipe(loss) => loss.coefficients(q, resistance, status),
+            Self::Throttle(loss) => loss
+                .fixed_coefficients(q, status)
+                .unwrap_or_else(|| loss.active_coefficients(q, setting)),
+        }
+    }
 }
 
 // Source: EPANET 2.3 types.h
