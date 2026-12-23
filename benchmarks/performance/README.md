@@ -1,8 +1,14 @@
 # Hydraulic performance on `benchmark.inp`
 
-The [follow-up measurements](ordered/README.md) cover three further changes to the custom solver, including CPU workers that keep timesteps in order, and a Metal GPU experiment.
+[Eight-page performance report](../../output/pdf/EPANET-RS-performance.pdf) · [Single-thread results](ordered/serial/README.md) · [Worker counts and GPU experiment](ordered/README.md)
 
-[Five-page report with charts and tables](../../output/pdf/EPANET-RS-performance.pdf) · [Per-step medians and quartiles](data/summary.csv) · [Raw timings](data/runs.csv) · [Numerical comparisons](data/accuracy.csv)
+On the latest one-day benchmark (`03282bb`), EPANET-RS solved all 97 reports in time order. Median solve time was **89.98 ms on one thread** and **77.20 ms with four workers**. Including reading and initialization, the single-thread median was **120.32 ms**. Both modes returned identical values and passed the numerical comparison with EPANET.
+
+Pages 1–2 show the latest changes. Page 3 covers the earlier worker study and GPU experiment. Pages 4–7 cover the original series below, which used independent reports for parallel runs. Page 8 explains the timing and accuracy checks.
+
+## Original study, steps 00–12
+
+[Per-step medians and quartiles](data/summary.csv) · [Raw timings](data/runs.csv) · [Numerical comparisons](data/accuracy.csv)
 
 The one-day simulation is the clearest comparison because all variants solve 97 hydraulic reports. With results kept in memory, EPANET 2.3.5 took **591.14 ms** to solve. At step 12, EPANET-RS took **159.36 ms sequentially** and **38.74 ms in parallel**. Compared with step 00, the sequential and parallel solves were 5.34× and 5.70× as fast.
 
@@ -77,7 +83,7 @@ The build script archives each revision in the temporary directory and checks wh
 | 1 day | `9949998b3891a0d14beb26f567ab4831daecf30118250b1d3a890c9528d0125c` |
 | 5 days | `c0fa9923e0bc009dcd1aca29e2a245921383f0b66786257ae82b40a82c65ddd7` |
 
-To regenerate the reference PDF from the **committed** measurements, use `python3 -B benchmarks/performance/report.py` with ReportLab installed. Its hardware description, run counts and interpretation describe this experiment. Use the summary script above to analyze fresh results separately.
+To regenerate the reference PDF from the **committed** measurements, use `python3 -B benchmarks/performance/report.py` with ReportLab installed. It uses the original data and both follow-up studies under `ordered/` and `ordered/serial/`. Use the summary script above to analyze fresh results separately.
 
 The optional regression test also checks the reduced network against full single-step solves for the duration in the local input.
 
