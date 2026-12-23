@@ -34,12 +34,12 @@ use simplelog::{debug, warn};
 use crate::error::{InputError, SolverError};
 use crate::model::network::Network;
 use crate::model::node::NodeType;
-use crate::model::options::{HeadlossFormula, SimulationOptions};
+use crate::model::options::{DemandModel, HeadlossFormula, SimulationOptions};
 use crate::model::units::FlowUnits;
 use crate::solver::hydraulicsolver::HydraulicSolver;
 use crate::solver::plan::SolvePlan;
 use crate::solver::result::SolverResult;
-use crate::solver::state::SolverState;
+use crate::solver::state::{PatternPlan, SolverState};
 
 use crate::model::control::ControlCondition;
 
@@ -180,66 +180,114 @@ impl Simulation {
         // assembly indices, geometry and pattern references for every step.
         let network = &self.network;
         let plan = SolvePlan::new(solver, network);
-
+        let patterns = PatternPlan::new(network);
         let times = &network.options.time_options;
         let report_steps = times.duration / times.report_timestep + 1;
         let mut results = SolverResult::new(network.links.len(), network.nodes.len(), report_steps);
 
         if parallel && plan.tanks.is_empty() && !network.has_pressure_controls() {
-            state.apply_patterns(network, 0);
-            let mut initial = state.clone();
-            solver.solve_step(network, &mut initial, &plan, &mut solver.scratch())?;
-            results.append(&initial, 0);
-            let reports: Vec<Result<SolverState, SolverError>> = (1..report_steps)
-                .into_par_iter()
-                .map(|step| {
-                    let mut working = initial.clone();
-                    working.apply_patterns(network, step * times.report_timestep);
-                    solver.solve_step(network, &mut working, &plan, &mut solver.scratch())?;
-                    Ok(working)
-                })
-                .collect();
-            for (step, report) in reports.into_iter().enumerate() {
-                results.append(&report?, step + 1);
-            }
+            Self::solve_parallel(solver, network, state, &plan, &patterns, &mut results)?;
             self.solved = true;
-        } else {
-            if parallel {
-                warn!(
-                    "Networks with tanks or pressure controls cannot be solved in parallel, running sequentially"
+            return Ok(results);
+        } else if parallel {
+            warn!(
+                "Networks with tanks or pressure controls cannot be solved in parallel, running sequentially"
+            );
+        }
+
+        // Keep the last state intact until convergence, as in run_hydraulics.
+        let mut scratch = solver.scratch();
+        let mut next = state.clone();
+        loop {
+            let t = self.time;
+            debug!(
+                "Running hydraulics at hour: {}:{:02}:{:02}",
+                t / 3600,
+                (t % 3600) / 60,
+                t % 60
+            );
+            patterns.apply(state, network, t);
+            state.apply_controls(network, t);
+            next.reset_for_patterns(state);
+            next.demands.copy_from_slice(&state.demands);
+            if network.options.demand_model == DemandModel::PDA {
+                next.demand_flows.copy_from_slice(&state.demand_flows);
+            }
+            solver.solve_step(network, &mut next, &plan, &mut scratch)?;
+            std::mem::swap(state, &mut next);
+            self.solved = true;
+            if t % times.report_timestep == 0 {
+                let step = t / times.report_timestep;
+                SolverResult::write_report(
+                    state,
+                    &network.options,
+                    &mut results.flows[step],
+                    &mut results.heads[step],
+                    &mut results.demands[step],
                 );
             }
-            loop {
-                let t = self.time;
-                debug!(
-                    "Running hydraulics at hour: {}:{:02}:{:02}",
-                    t / 3600,
-                    (t % 3600) / 60,
-                    t % 60
-                );
-                state.apply_patterns(network, t);
-                state.apply_controls(network, t);
-                let mut next = state.clone();
-                solver.solve_step(network, &mut next, &plan, &mut solver.scratch())?;
-                *state = next;
-                self.solved = true;
-                if t % times.report_timestep == 0 {
-                    results.append(state, t / times.report_timestep);
-                }
-                if Self::advance_time(
-                    network,
-                    state,
-                    &mut self.time,
-                    self.skip_timesteps,
-                    !plan.tanks.is_empty(),
-                ) == 0
-                {
-                    break;
-                }
+            if Self::advance_time(
+                network,
+                state,
+                &mut self.time,
+                self.skip_timesteps,
+                !plan.tanks.is_empty(),
+            ) == 0
+            {
+                break;
             }
         }
-        results.convert_units(&network.options.flow_units, &network.options.unit_system);
         Ok(results)
+    }
+
+    /// Independent steps all start from the converged time-zero state.
+    fn solve_parallel(
+        solver: &HydraulicSolver,
+        network: &Network,
+        state: &mut SolverState,
+        plan: &SolvePlan,
+        patterns: &PatternPlan,
+        results: &mut SolverResult,
+    ) -> Result<(), SolverError> {
+        patterns.apply(state, network, 0);
+        let mut initial = state.clone();
+        solver.solve_step(network, &mut initial, plan, &mut solver.scratch())?;
+        SolverResult::write_report(
+            &initial,
+            &network.options,
+            &mut results.flows[0],
+            &mut results.heads[0],
+            &mut results.demands[0],
+        );
+
+        let steps = results.flows.len() - 1;
+        if steps == 0 {
+            return Ok(());
+        }
+        // A Rayon task can process several reports in its own scratch
+        // space. Write directly to disjoint rows and propagate the first
+        // error in report order, regardless of worker completion order.
+        let error = results.flows[1..=steps]
+            .par_iter_mut()
+            .zip(&mut results.heads[1..=steps])
+            .zip(&mut results.demands[1..=steps])
+            .enumerate()
+            .map_init(
+                || (solver.scratch(), initial.clone()),
+                |(scratch, working), (i, ((flows, heads), demands))| {
+                    let time = (i + 1) * network.options.time_options.report_timestep;
+                    working.reset_for_patterns(&initial);
+                    patterns.apply(working, network, time);
+                    solver.solve_step(network, working, plan, scratch)?;
+                    SolverResult::write_report(working, &network.options, flows, heads, demands);
+                    Ok(())
+                },
+            )
+            .find_map_first(Result::err);
+        if let Some(err) = error {
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Calculates the time step for the next hydraulic time step.
