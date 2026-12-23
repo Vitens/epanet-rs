@@ -372,6 +372,19 @@ pub(crate) struct ThrottleLoss {
 }
 
 impl ThrottleLoss {
+    /// A closed throttle or a throttle with zero effective loss has a
+    /// constant gradient for the entire uncontrolled simulation.
+    pub(crate) fn constant_gradient(&self, status: LinkStatus, setting: f64) -> Option<f64> {
+        let km = match status {
+            LinkStatus::Closed | LinkStatus::TempClosed | LinkStatus::FixedClosed => {
+                return Some(BIG_VALUE);
+            }
+            LinkStatus::Open | LinkStatus::FixedOpen => self.open_km,
+            _ => 0.02517 * setting / self.diameter4,
+        };
+        (km <= 0.0).then_some(SMALL_VALUE)
+    }
+
     #[inline]
     pub(crate) fn new(valve: &Valve) -> Self {
         let diameter4 = valve.diameter.powi(4);

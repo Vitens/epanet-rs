@@ -219,10 +219,18 @@ impl PatternPlan {
                 }
                 NodeType::Junction(junction) if !node.disabled => {
                     if let Some((first, rest)) = junction.demands.split_first() {
-                        first_demands
-                            .entry(first.pattern_index.or(default))
-                            .or_default()
-                            .push((i, first.basedemand));
+                        // A zero base with no pattern cannot contribute after
+                        // demands.fill(0.0). Keep nonfinite products observable.
+                        let pattern = first.pattern_index.or(default);
+                        if first.basedemand != 0.0
+                            || pattern.is_some()
+                            || !network.options.demand_multiplier.is_finite()
+                        {
+                            first_demands
+                                .entry(pattern)
+                                .or_default()
+                                .push((i, first.basedemand));
+                        }
                         for demand in rest {
                             additional_demands.push((
                                 i,
@@ -378,6 +386,7 @@ mod tests {
         for (id, entry) in [
             ("zero", demand(0., Some("bad"))),
             ("constant", demand(2., None)),
+            ("unpatterned-zero", demand(0., None)),
         ] {
             net.add_junction(
                 id,
@@ -392,5 +401,9 @@ mod tests {
         PatternPlan::new(&net).apply(&mut state, &net, 0);
         assert!(state.demands[0].is_nan());
         assert_eq!(state.demands[1], 2.);
+        assert_eq!(state.demands[2], 0.);
+        net.options.demand_multiplier = f64::INFINITY;
+        PatternPlan::new(&net).apply(&mut state, &net, 0);
+        assert!(state.demands[2].is_nan());
     }
 }

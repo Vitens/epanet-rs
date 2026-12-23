@@ -336,7 +336,7 @@ impl PipeLoss {
 pub(crate) struct FixedPipes {
     pipes: Vec<OpenPipe>,
     transition: Vec<[f64; 4]>,
-    minor_losses: Vec<(usize, PipeLoss, f64)>,
+    scalar: Vec<(usize, PipeLoss, f64)>,
 }
 
 struct OpenPipe {
@@ -346,6 +346,8 @@ struct OpenPipe {
     resistance: f64,
     linear: f64,
     inverse: f64,
+    laminar_max: f64,
+    turbulent_min: f64,
 }
 
 impl OpenPipe {
@@ -366,14 +368,26 @@ impl FixedPipes {
     pub(crate) fn new(items: impl Iterator<Item = (usize, PipeLoss, f64)>) -> Self {
         let mut pipes = Vec::with_capacity(items.size_hint().0);
         let mut transition = Vec::with_capacity(items.size_hint().0);
-        let mut minor_losses = Vec::new();
+        let mut scalar = Vec::new();
         for (index, pipe, resistance) in items {
             debug_assert!(pipe.supports_batch());
-            if pipe.minor_loss != 0.0 {
-                minor_losses.push((index, pipe, resistance));
+            let scale = pipe.viscosity_diameter;
+            let threshold = A1 * scale;
+            if pipe.minor_loss != 0.0 || !(threshold.is_finite() && threshold > 0.0) {
+                scalar.push((index, pipe, resistance));
                 continue;
             }
-            let scale = pipe.viscosity_diameter;
+            // Find the first positive flow that satisfies q / scale >= A1.
+            // Rounding the product A1 * scale can put that cutoff one
+            // representable value to either side. Check it once per pipe.
+            let previous = f64::from_bits(threshold.to_bits() - 1);
+            let turbulent_min = if threshold / scale < A1 {
+                f64::from_bits(threshold.to_bits() + 1)
+            } else if previous / scale >= A1 {
+                previous
+            } else {
+                threshold
+            };
             let linear = 16.0 * PI * scale * resistance;
             pipes.push(OpenPipe {
                 index,
@@ -382,13 +396,15 @@ impl FixedPipes {
                 resistance,
                 linear,
                 inverse: linear.recip(),
+                laminar_max: A2 * scale,
+                turbulent_min,
             });
             transition.push(pipe.transition_coefficients());
         }
         Self {
             pipes,
             transition,
-            minor_losses,
+            scalar,
         }
     }
 
@@ -404,14 +420,14 @@ impl FixedPipes {
                 // the multiply and divide for the scalar law's rounding.
                 g[p.index] = p.inverse;
                 y[p.index] = q * p.linear / p.linear;
-                let laminar = q.abs() <= A2 * p.scale;
-                let high = q.abs() / p.scale >= A1;
+                let laminar = q.abs() <= p.laminar_max;
+                let high = q.abs() >= p.turbulent_min;
                 // Both writes go to free slots. Advance only the queue
                 // whose result needs to replace the laminar estimate.
                 transition[n_transition] = j as u8;
                 turbulent[n_turbulent] = j as u8;
                 n_transition += usize::from(!laminar & !high);
-                n_turbulent += usize::from(!laminar & high);
+                n_turbulent += usize::from(high);
             }
             for &id in &transition[..n_transition] {
                 let p = &block[id as usize];
@@ -444,7 +460,7 @@ impl FixedPipes {
                 (g[p.index], y[p.index]) = p.turbulent(flow[p.index]);
             }
         }
-        for &(i, p, r) in &self.minor_losses {
+        for &(i, p, r) in &self.scalar {
             (g[i], y[i]) = p.dw_coefficients(flow[i], r);
         }
     }
@@ -567,9 +583,14 @@ mod tests {
         }
         let prepared = FixedPipes::new(items.iter().copied());
         let ratios = [0.0, -0.0, A2, -A2, 2100.0, -2320.0, A1, -4123.0, 12654.0];
-        for offset in 0..ratios.len() {
+        for offset in 0..ratios.len() + 2 {
             for &(i, p, r) in &items {
-                flows[i] = p.viscosity_diameter * ratios[(i + offset) % ratios.len()];
+                let threshold = p.viscosity_diameter * A1;
+                flows[i] = match offset {
+                    0 => f64::from_bits(threshold.to_bits() - 1),
+                    1 => f64::from_bits(threshold.to_bits() + 1),
+                    _ => p.viscosity_diameter * ratios[(i + offset) % ratios.len()],
+                };
                 expected[i] = p.coefficients(flows[i], r, LinkStatus::Open);
             }
             prepared.eval(&flows, &mut g, &mut y);

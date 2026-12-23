@@ -39,6 +39,7 @@ struct Block {
     y: Vec<f64>,
     prefix: Vec<[f64; 2]>,
     pipes: FixedPipes,
+    linear: Vec<usize>,
     other: Vec<(usize, PassiveLink, usize)>,
     stats: IterationStatistics,
 }
@@ -64,6 +65,11 @@ impl Block {
                 )
             {
                 pipes.push((k, pipe, state.resistances[i]));
+            } else if let PassiveLink::Throttle(p) = loss
+                && let Some(gradient) = p.constant_gradient(state.statuses[i], state.settings[i])
+            {
+                self.g[k] = gradient.recip();
+                self.linear.push(k);
             } else {
                 self.other.push((k, loss, i));
             }
@@ -77,6 +83,9 @@ impl Block {
         let g = &mut self.g;
         let y = &mut self.y;
         self.pipes.eval(f, g, y);
+        for &i in &self.linear {
+            y[i] = f[i];
+        }
         for &(i, loss, link) in &self.other {
             (g[i], y[i]) = loss.coefficients(
                 f[i],
@@ -91,22 +100,32 @@ impl Block {
         // For each path, keep the same linearized head drop Q*r - s
         // and demand prefix as the general reduced solve.
         let mut start = 0;
+        let n = self.prefix.len();
+        let edges = &self.edges[..n];
+        let f = &f[..n];
+        let y = &y[..n];
+        let g = &g[..n];
         for path in &mut self.paths {
+            assert!(path.last < n);
             let (mut r, mut s, mut d) = (0., 0., 0.);
-            for k in start..=path.last {
-                let step = &self.edges[k];
+            for k in start..path.last {
+                let step = &edges[k];
                 let res = g[k].recip();
                 r += res;
                 s += (d + step.sign * (f[k] - y[k])) * res;
                 self.prefix[k] = [r, s];
-                if k != path.last {
-                    d += withdrawals[step.end];
-                }
+                d += withdrawals[step.end];
             }
+            let k = path.last;
+            // The final endpoint is retained. Its demand belongs to the core.
+            let res = g[k].recip();
+            r += res;
+            s += (d + edges[k].sign * (f[k] - y[k])) * res;
+            self.prefix[k] = [r, s];
             path.demand = d;
             path.conductance = r.recip();
             path.offset = s * path.conductance;
-            start = path.last + 1;
+            start = k + 1;
         }
         true
     }
@@ -131,6 +150,12 @@ impl Block {
     // stored sign maps the path orientation back to the original link.
     fn update(&mut self, withdrawals: &[f64], heads: &[f64], omega: f64) {
         let mut stats = IterationStatistics::default();
+        let n = self.prefix.len();
+        let edges = &self.edges[..n];
+        let f = &mut self.flows[..n];
+        let y = &self.y[..n];
+        let g = &self.g[..n];
+        let h = &mut self.heads[..n];
         let mut first = 0;
         for path in &self.paths {
             let start = heads[path.start];
@@ -139,25 +164,25 @@ impl Block {
             let mut prev = start;
             for k in first..path.last {
                 let [r, s] = self.prefix[k];
-                let h = start + (s - q * r);
-                self.heads[k] = h;
+                let v = start + (s - q * r);
+                h[k] = v;
                 Self::update_flow(
-                    &mut self.flows[k],
-                    self.g[k],
-                    self.y[k],
-                    (prev - h) * self.edges[k].sign,
+                    &mut f[k],
+                    g[k],
+                    y[k],
+                    (prev - v) * edges[k].sign,
                     omega,
                     &mut stats,
                 );
-                prev = h;
+                prev = v;
             }
-            self.heads[path.last] = end;
+            h[path.last] = end;
             let k = path.last;
             Self::update_flow(
-                &mut self.flows[k],
-                self.g[k],
-                self.y[k],
-                (prev - end) * self.edges[k].sign,
+                &mut f[k],
+                g[k],
+                y[k],
+                (prev - end) * edges[k].sign,
                 omega,
                 &mut stats,
             );
@@ -186,13 +211,29 @@ impl Block {
     }
 }
 
+struct PathBlocks {
+    blocks: Vec<Block>,
+    // Location of each path in the original matrix assembly order.
+    order: Vec<(usize, usize)>,
+}
+
 impl Reduction {
-    fn blocks(&self, network: &Network, state: &SolverState) -> Option<Vec<Block>> {
+    fn blocks(&self, network: &Network, state: &SolverState) -> Option<PathBlocks> {
         let mut blocks = Vec::new();
         let mut owner = vec![None; state.heads.len()];
 
         let mut begin = 0;
-        for path in &self.paths {
+        let mut order = vec![(0, 0); self.paths.len()];
+        // Give the inner loops predictable trip counts, while retaining
+        // the link order along each path and the original matrix sum order.
+        let mut list = Vec::with_capacity(self.paths.len());
+        for (i, p) in self.paths.iter().enumerate() {
+            list.push((p.last + 1 - begin, begin, i));
+            begin = p.last + 1;
+        }
+        list.sort_unstable_by_key(|x| x.0);
+        for (_, begin, i) in list {
+            let path = &self.paths[i];
             if blocks
                 .last()
                 .is_none_or(|b: &Block| b.edges.len() >= SEGMENTS_PER_BLOCK)
@@ -208,6 +249,7 @@ impl Reduction {
                 }
                 b.edges.push(*e);
             }
+            order[i] = (idx, b.paths.len());
             b.paths.push(LocalPath {
                 start: path.start,
                 end: path.end,
@@ -216,7 +258,6 @@ impl Reduction {
                 offset: 0.,
                 demand: 0.,
             });
-            begin = path.last + 1;
         }
         if blocks.is_empty() {
             return None;
@@ -241,18 +282,19 @@ impl Reduction {
         for b in &mut blocks {
             b.prepare(network, state)?;
         }
-        Some(blocks)
+        Some(PathBlocks { blocks, order })
     }
 
     fn ordered_step(
         &self,
         w: &mut super::Workspace<f64>,
-        blocks: &mut [Block],
+        groups: &mut PathBlocks,
         state: &SolverState,
         heads: &mut [f64],
         options: &SimulationOptions,
         multi: bool,
     ) -> Option<()> {
+        let PathBlocks { blocks, order } = groups;
         let mut damping = Damping::new();
 
         for _ in 0..options.max_trials {
@@ -269,7 +311,8 @@ impl Reduction {
                 return None;
             }
             self.clear_matrix(w);
-            for (path, local) in self.paths.iter().zip(blocks.iter().flat_map(|b| &b.paths)) {
+            for (path, &(block, index)) in self.paths.iter().zip(order.iter()) {
+                let local = &blocks[block].paths[index];
                 path.accumulate(w, heads, local.conductance, local.offset, local.demand);
             }
             if !self.solve_core(w, heads) {
@@ -313,10 +356,10 @@ impl SolvePlan {
         workers: usize,
     ) -> Option<()> {
         let r = self.reduction.as_ref()?;
-        let mut blocks = r.blocks(network, state)?;
+        let mut groups = r.blocks(network, state)?;
         let workers = if workers > 1 {
             let available = std::thread::available_parallelism().map_or(1, |n| n.get());
-            workers.min(blocks.len()).min(available)
+            workers.min(groups.blocks.len()).min(available)
         } else {
             1
         };
@@ -337,14 +380,14 @@ impl SolvePlan {
                     step * options.time_options.report_timestep,
                 );
                 let w = r.prepare(&mut buf, heads.len(), |i| demands[i]);
-                r.ordered_step(w, &mut blocks, state, &mut heads, options, multi)?;
+                r.ordered_step(w, &mut groups, state, &mut heads, options, multi)?;
                 let last = step + 1 == results.heads.len();
                 let f = &mut results.flows[step];
                 let h = &mut results.heads[step];
                 for (dest, &x) in h.iter_mut().zip(&heads) {
                     *dest = x * hs;
                 }
-                for b in &blocks {
+                for b in &groups.blocks {
                     for ((e, &q), &v) in b.edges.iter().zip(&b.flows).zip(&b.heads) {
                         f[e.link] = q * qs;
                         h[e.end] = v * hs;
@@ -353,7 +396,7 @@ impl SolvePlan {
                 if last {
                     state.demands.copy_from_slice(demands);
                     state.heads.copy_from_slice(&heads);
-                    for b in &blocks {
+                    for b in &groups.blocks {
                         for ((e, &q), &v) in b.edges.iter().zip(&b.flows).zip(&b.heads) {
                             state.flows[e.link] = q;
                             state.heads[e.end] = v;
