@@ -1,6 +1,6 @@
-//! Sparse Cholesky solves with a fixed Jacobian pattern.
+//! Sparse symmetric solves with a fixed Jacobian pattern.
 //!
-//! faer provides the AMD permutation, elimination tree and fill pattern. For
+//! faer provides the elimination tree and fill pattern. For
 //! simplicial factors the same entries are visited on every iteration, so we
 //! record those visits once. Numerical solves then only touch the coefficients,
 //! a dense work column and the factor. Supernodal systems stay with faer.
@@ -21,51 +21,91 @@ pub struct LinearSolver {
 }
 
 enum Plan {
+    Eliminate(super::elimination::Elimination),
+    Columns(super::columns::ColumnPlan),
     Simplicial(SimplicialPlan),
     General(SymbolicSparseColMat<usize>),
 }
 
 pub(super) struct LinearScratch {
-    factor: Vec<f64>,
-    work: Vec<f64>,
-    x: Vec<f64>,
+    pub(super) factor: Vec<f64>,
+    pub(super) work: Vec<f64>,
+    pub(super) x: Vec<f64>,
     buffer: MemBuffer,
 }
 
 impl LinearSolver {
     pub(super) fn new(pattern: &SymbolicSparseColMat<usize>) -> Result<Self, FaerError> {
-        let symbolic = factorize_symbolic_cholesky(
-            pattern.as_ref(),
-            Side::Lower,
-            SymmetricOrdering::Amd,
-            Default::default(),
-        )?;
+        Self::with_order(pattern, SymmetricOrdering::Amd)
+    }
+
+    pub(super) fn with_network_order(
+        pattern: &SymbolicSparseColMat<usize>,
+        edges: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<Self, FaerError> {
+        let n = pattern.ncols();
+        let order = super::ordering::minimum_degree(n, edges);
+        let mut inverse = vec![0; n];
+        for (i, &j) in order.iter().enumerate() {
+            inverse[j] = i;
+        }
+        let perm = faer::perm::PermRef::new_checked(&order, &inverse, n);
+        Self::with_order(pattern, SymmetricOrdering::Custom(perm))
+    }
+
+    fn with_order(
+        pattern: &SymbolicSparseColMat<usize>,
+        order: SymmetricOrdering<'_, usize>,
+    ) -> Result<Self, FaerError> {
+        let custom = matches!(order, SymmetricOrdering::Custom(_));
+        let symbolic =
+            factorize_symbolic_cholesky(pattern.as_ref(), Side::Lower, order, Default::default())?;
         let plan = match symbolic.raw() {
-            // A lower CSC Jacobian has one diagonal per column and no
-            // duplicates. Its entries and the unknowns both fit in the
-            // factor, so its nonzero count bounds all compact indices.
-            SymbolicCholeskyRaw::Simplicial(l) if l.len_val() <= u32::MAX as usize => {
+            SymbolicCholeskyRaw::Simplicial(l) if custom && l.len_val() <= u32::MAX as usize => {
                 let (_, inverse) = symbolic.perm().unwrap().arrays();
-                Plan::Simplicial(SimplicialPlan::new(
+                Plan::Columns(super::columns::ColumnPlan::new(
                     pattern,
                     inverse,
                     l.col_ptr(),
                     l.row_idx(),
                 ))
             }
+            // A lower CSC Jacobian has one diagonal per column and no
+            // duplicates. Its entries and the unknowns both fit in the
+            // factor, so its nonzero count bounds all compact indices.
+            SymbolicCholeskyRaw::Simplicial(l) if l.len_val() <= u32::MAX as usize => {
+                let (_, inverse) = symbolic.perm().unwrap().arrays();
+                if let Some(e) =
+                    super::elimination::Elimination::new(pattern, inverse, l.col_ptr(), l.row_idx())
+                {
+                    Plan::Eliminate(e)
+                } else {
+                    Plan::Simplicial(SimplicialPlan::new(
+                        pattern,
+                        inverse,
+                        l.col_ptr(),
+                        l.row_idx(),
+                    ))
+                }
+            }
             _ => Plan::General(pattern.clone()),
         };
         Ok(Self { symbolic, plan })
     }
 
-    /// Maps each AMD-ordered unknown back to its original position.
+    pub(super) fn precise(&self) -> bool {
+        matches!(self.plan, Plan::Columns(_))
+    }
+    /// Maps each permuted unknown back to its original position.
     pub fn permutation(&self) -> &[usize] {
         self.symbolic.perm().unwrap().arrays().0
     }
 
     pub(super) fn scratch(&self) -> LinearScratch {
         let (size, req) = match &self.plan {
-            Plan::Simplicial(_) => (self.symbolic.nrows(), StackReq::empty()),
+            Plan::Eliminate(_) | Plan::Simplicial(_) | Plan::Columns(_) => {
+                (self.symbolic.nrows(), StackReq::empty())
+            }
             Plan::General(_) => {
                 let par = faer::get_global_parallelism();
                 (
@@ -101,6 +141,8 @@ impl LinearSolver {
         scratch: &mut LinearScratch,
     ) -> Result<(), LltError> {
         match &self.plan {
+            Plan::Eliminate(plan) => return plan.solve(values, rhs, self.permutation(), scratch),
+            Plan::Columns(plan) => return plan.solve(values, rhs, self.permutation(), scratch),
             Plan::Simplicial(plan) => {
                 let perm = self.permutation();
                 plan.factorize_and_forward_solve(values, rhs, perm, scratch)?;
@@ -337,6 +379,52 @@ mod tests {
             }
         }
         SparseColMat::try_new_from_triplets(n, n, &entries).unwrap()
+    }
+
+    #[test]
+    fn sparse_plans_recover_after_a_bad_pivot() {
+        for column in [false, true] {
+            let a = matrix(if column { 83 } else { 23 }, false);
+            let n = a.nrows();
+            let pattern = a.symbolic().to_owned().unwrap();
+            let edges = (0..n).flat_map(|j| {
+                pattern.row_idx()[pattern.col_ptr()[j] + 1..pattern.col_ptr()[j + 1]]
+                    .iter()
+                    .map(move |&i| (j, i))
+            });
+            let plan = if column {
+                LinearSolver::with_network_order(&pattern, edges)
+            } else {
+                LinearSolver::new(&pattern)
+            }
+            .unwrap();
+            assert!(matches!(
+                (&plan.plan, column),
+                (Plan::Columns(_), true) | (Plan::Eliminate(_), false)
+            ));
+            let mut scratch = plan.scratch();
+            let mut rhs: Vec<_> = (0..n).map(|i| i as f64).collect();
+            let original = rhs.clone();
+            let mut bad = a.val().to_vec();
+            let pivot = n / 2;
+            bad[pattern.col_ptr()[plan.permutation()[pivot]]] = -1.0;
+            assert!(
+                matches!(plan.solve(&bad,&mut rhs,&mut scratch), Err(LltError::Numeric(NonPositivePivot{index})) if index==pivot+1)
+            );
+            assert_eq!(rhs, original);
+
+            plan.solve(a.val(), &mut rhs, &mut scratch).unwrap();
+            let reference = Llt::try_new_with_symbolic(
+                SymbolicLlt::try_new(a.symbolic(), Side::Lower).unwrap(),
+                a.as_ref(),
+                Side::Lower,
+            )
+            .unwrap()
+            .solve(&Mat::from_fn(n, 1, |i, _| original[i]));
+            for (i, &value) in rhs.iter().enumerate() {
+                assert!((value - reference[(i, 0)]).abs() < 1e-12);
+            }
+        }
     }
 
     #[test]

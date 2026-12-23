@@ -20,22 +20,22 @@ impl Endpoints {
         rhs: &mut [f64],
         unknowns: &[Option<usize>],
         heads: &[f64],
-        residual: f64,
+        y: f64,
         g_inv: f64,
     ) {
         let u = unknowns[self.start];
         let v = unknowns[self.end];
         if let Some(row) = u {
-            rhs[row] -= residual;
+            rhs[row] += y;
             if v.is_none() {
-                rhs[row] += g_inv * heads[self.end];
+                rhs[row] = g_inv.mul_add(heads[self.end], rhs[row]);
             }
         }
         if let Some(row) = v {
-            rhs[row] += residual;
             if u.is_none() {
-                rhs[row] += g_inv * heads[self.start];
+                rhs[row] = g_inv.mul_add(heads[self.start], rhs[row]);
             }
+            rhs[row] -= y;
         }
     }
 }
@@ -64,6 +64,7 @@ impl HydraulicSolver {
             rhs,
             link_coefficients,
             excess_flows,
+            &mut vec![0.0; plan.unknowns.len()],
         );
         self.grounded_node_contributions(values, grounded_nodes);
     }
@@ -78,16 +79,34 @@ impl HydraulicSolver {
         rhs: &mut [f64],
         link_coefficients: &mut ResistanceCoefficients,
         excess_flows: &[f64],
+        inflow: &mut [f64],
     ) {
-        self.link_contributions(
-            network,
-            state,
-            plan,
-            values,
-            rhs,
-            link_coefficients,
-            excess_flows,
-        );
+        // Sum nodal flows separately from head-loss corrections. Cancelling
+        // them per link loses precision on nearly isolated components.
+        if self.symbolic_llt.precise() {
+            inflow.fill(0.);
+            self.link_contributions::<true>(
+                network,
+                state,
+                plan,
+                values,
+                rhs,
+                link_coefficients,
+                excess_flows,
+                inflow,
+            );
+        } else {
+            self.link_contributions::<false>(
+                network,
+                state,
+                plan,
+                values,
+                rhs,
+                link_coefficients,
+                excess_flows,
+                inflow,
+            );
+        }
         self.emitter_contributions(network, state, values, rhs, &plan.emitters);
         // if Pressure Dependent Analysis, assemble the contributions from the pressure dependent demand
         if network.options.demand_model == DemandModel::PDA {
@@ -99,8 +118,14 @@ impl HydraulicSolver {
         } else {
             &state.demands
         };
-        for (entry, &i) in rhs.iter_mut().zip(&plan.unknowns) {
-            *entry -= demands[i];
+        if self.symbolic_llt.precise() {
+            for ((entry, &i), &q) in rhs.iter_mut().zip(&plan.unknowns).zip(inflow.iter()) {
+                *entry += q - demands[i];
+            }
+        } else {
+            for (entry, &i) in rhs.iter_mut().zip(&plan.unknowns) {
+                *entry -= demands[i];
+            }
         }
     }
 
@@ -117,7 +142,7 @@ impl HydraulicSolver {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn link_contributions(
+    fn link_contributions<const PRECISE: bool>(
         &self,
         network: &Network,
         state: &mut SolverState,
@@ -126,35 +151,41 @@ impl HydraulicSolver {
         rhs: &mut [f64],
         link_coefficients: &mut ResistanceCoefficients,
         excess_flows: &[f64],
+        inflow: &mut [f64],
     ) {
         // viscosity is a global option, compute it once per assembly
         let viscosity = network.options.kinematic_viscosity();
 
-        crate::model::pipe::PipeLoss::batch::<1>(
+        crate::model::pipe::PipeLoss::batch::<1, PRECISE>(
             &plan.batched_pipes,
             &state.resistances,
             &state.statuses,
             |i, _| state.flows[i],
             |i, _, coeff| (link_coefficients.g_inv[i], link_coefficients.y[i]) = coeff,
         );
+        for &(i, loss) in &plan.other_losses {
+            (link_coefficients.g_inv[i], link_coefficients.y[i]) = loss.coefficients(
+                state.flows[i],
+                state.resistances[i],
+                state.settings[i],
+                state.statuses[i],
+            );
+        }
         // Preserve the original accumulation order, including parallel pipes.
         for (i, prepared) in plan.interior.iter().enumerate() {
             if let Some(p) = prepared {
                 let q = state.flows[i];
-                if let Some(loss) = p.loss {
-                    (link_coefficients.g_inv[i], link_coefficients.y[i]) = loss.coefficients(
-                        q,
-                        state.resistances[i],
-                        state.settings[i],
-                        state.statuses[i],
-                    );
-                }
                 let g_inv = link_coefficients.g_inv[i];
                 let y = link_coefficients.y[i];
                 values[p.diag_u as usize] += g_inv;
-                rhs[p.u as usize] -= q - y;
+                if PRECISE {
+                    inflow[p.u as usize] -= q;
+                    inflow[p.v as usize] += q;
+                }
+                let y = if PRECISE { y } else { y - q };
+                rhs[p.u as usize] += y;
                 values[p.diag_v as usize] += g_inv;
-                rhs[p.v as usize] += q - y;
+                rhs[p.v as usize] -= y;
                 values[p.off_diag as usize] -= g_inv;
                 continue;
             }
@@ -166,7 +197,7 @@ impl HydraulicSolver {
 
             let q = state.flows[i];
             let csc_index = &self.csc_indices[i];
-            let mut coefficients = link.coefficients(&CoefficientInputs {
+            let inputs = CoefficientInputs {
                 q,
                 resistance: state.resistances[i],
                 setting: state.settings[i],
@@ -176,7 +207,11 @@ impl HydraulicSolver {
                 elevation_upstream: network.nodes[link.start_node].elevation,
                 elevation_downstream: network.nodes[link.end_node].elevation,
                 viscosity,
-            });
+            };
+            let mut coefficients = match &link.link_type {
+                LinkType::Pump(pump) => pump.network_coefficients(&inputs, network),
+                _ => link.coefficients(&inputs),
+            };
 
             if let LinkType::Valve(valve) = &link.link_type
                 && valve.valve_type == ValveType::GPV
@@ -209,11 +244,23 @@ impl HydraulicSolver {
             let u = self.node_to_unknown[link.start_node];
             let v = self.node_to_unknown[link.end_node];
 
+            if PRECISE {
+                if let Some(row) = u {
+                    inflow[row] -= q;
+                }
+                if let Some(row) = v {
+                    inflow[row] += q;
+                }
+            }
             plan.endpoints[i].add_rhs(
                 rhs,
                 &self.node_to_unknown,
                 &state.heads,
-                q - coefficients.y,
+                if PRECISE {
+                    coefficients.y
+                } else {
+                    coefficients.y - q
+                },
                 coefficients.g_inv,
             );
             if let Some(diag) = csc_index.diag_u {

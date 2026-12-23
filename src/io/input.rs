@@ -261,7 +261,8 @@ impl Network {
             }
             if let LinkType::Pipe(pipe) = &mut link.link_type {
                 // convert the minor loss to a coefficient
-                pipe.minor_loss = 0.02517 * pipe.minor_loss / pipe.diameter.powi(4);
+                pipe.minor_loss =
+                    0.02517 * pipe.minor_loss / pipe.diameter.powi(2) / pipe.diameter.powi(2);
             }
             // tank links_to/links_from are maintained by Network::add_link
         }

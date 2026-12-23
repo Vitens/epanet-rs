@@ -215,7 +215,15 @@ impl PatternPlan {
                 }
                 NodeType::Junction(junction) if !node.disabled => {
                     for demand in &junction.demands {
-                        demands.push((i, demand.basedemand, demand.pattern_index.or(default)));
+                        // An unpatterned zero contributes nothing after demands.fill(0.0).
+                        // Keep the multiplication if it can produce a nonfinite value.
+                        let pattern = demand.pattern_index.or(default);
+                        if demand.basedemand != 0.0
+                            || pattern.is_some()
+                            || !network.options.demand_multiplier.is_finite()
+                        {
+                            demands.push((i, demand.basedemand, pattern));
+                        }
                     }
                 }
                 _ => {}
