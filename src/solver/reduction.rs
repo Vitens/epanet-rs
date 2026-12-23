@@ -283,7 +283,7 @@ impl Reduction {
         let solver = if core.is_empty() {
             None // Pure trees or paths between reservoirs need no factorization.
         } else {
-            let solver = LinearSolver::new(&pattern).ok()?;
+            let solver = LinearSolver::new(&pattern, true).ok()?;
             if !solver.simplicial() {
                 return None;
             }

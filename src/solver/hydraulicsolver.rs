@@ -144,8 +144,10 @@ impl HydraulicSolver {
         // Keep the public Jacobian template. Workers only allocate its values.
         let values = vec![0.0; sparsity_pattern.compute_nnz()];
         let jac = SparseColMat::new(sparsity_pattern.clone(), values);
-        let symbolic_llt = LinearSolver::new(&sparsity_pattern)
-            .map_err(|e| SolverError::Factorization(e.to_string()))?;
+        let times = &network.options.time_options;
+        let symbolic_llt =
+            LinearSolver::new(&sparsity_pattern, times.duration >= times.report_timestep)
+                .map_err(|e| SolverError::Factorization(e.to_string()))?;
         let perm_fwd = symbolic_llt.permutation().to_vec();
 
         Ok(Self {

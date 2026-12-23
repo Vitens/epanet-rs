@@ -2,8 +2,8 @@
 //!
 //! faer provides the AMD permutation, elimination tree and fill pattern. For
 //! simplicial factors the same entries are visited on every iteration, so we
-//! record those visits once. Numerical solves then only touch the coefficients,
-//! a dense work column and the factor. Supernodal systems stay with faer.
+//! record those visits once. For large, sparse factors we can also precompute
+//! where each column updates its successors. Supernodal systems stay with faer.
 
 use super::lanes::Lanes;
 #[cfg(test)]
@@ -36,7 +36,10 @@ pub(super) struct LinearScratch<T = f64> {
 }
 
 impl LinearSolver {
-    pub(super) fn new(pattern: &SymbolicSparseColMat<usize>) -> Result<Self, FaerError> {
+    pub(super) fn new(
+        pattern: &SymbolicSparseColMat<usize>,
+        extended: bool,
+    ) -> Result<Self, FaerError> {
         let symbolic = factorize_symbolic_cholesky(
             pattern.as_ref(),
             Side::Lower,
@@ -54,6 +57,7 @@ impl LinearSolver {
                     inverse,
                     l.col_ptr(),
                     l.row_idx(),
+                    extended,
                 ))
             }
             _ => Plan::General(pattern.clone()),
@@ -84,7 +88,12 @@ impl LinearSolver {
         LinearScratch {
             factor: vec![T::default(); self.symbolic.len_val()],
             x: vec![T::default(); size],
-            work: vec![T::default(); size],
+            work: match &self.plan {
+                Plan::Simplicial(p) if matches!(p.elimination, Elimination::Rows(_)) => {
+                    vec![T::default(); size]
+                }
+                _ => Vec::new(),
+            },
             buffer: MemBuffer::new(req),
         }
     }
@@ -116,16 +125,18 @@ impl LinearSolver {
         };
         let perm = self.permutation();
         let x = &mut scratch.x;
-        let mut start = 0;
-        for (k, row) in plan.rows.iter().enumerate() {
-            let inv = T::from(factor[plan.columns[k] as usize]);
-            x[k] = Self::forward_row(
-                &plan.forward[start..row.end_steps as usize],
-                factor,
-                x,
-                rhs[perm[k]],
-            ) * inv;
-            start = row.end_steps as usize;
+        for (value, &p) in x.iter_mut().zip(perm) {
+            *value = rhs[p];
+        }
+        // Scatter in increasing column order, the same order used to
+        // accumulate each row of the triangular solve.
+        for (k, bounds) in plan.columns.windows(2).enumerate() {
+            let start = bounds[0] as usize;
+            let y = x[k] * T::from(factor[start]);
+            x[k] = y;
+            for i in start + 1..bounds[1] as usize {
+                x[plan.indices[i] as usize] -= T::from(factor[i]) * y;
+            }
         }
         plan.backward_solve(factor, rhs, perm, x);
     }
@@ -196,14 +207,137 @@ impl LinearSolver {
 }
 
 struct SimplicialPlan {
+    columns: Vec<u32>,
+    indices: Vec<u32>,
+    elimination: Elimination,
+}
+
+enum Elimination {
+    Rows(RowPlan),
+    Columns(ColumnPlan),
+}
+
+struct RowPlan {
     rows: Vec<Row>,
     // (permuted column, value index in the original Jacobian)
     input: Vec<(u32, u32)>,
     steps: Vec<Step>,
-    columns: Vec<u32>,
     // (column, factor value index) in substitution order
     forward: Vec<(u32, u32)>,
-    indices: Vec<u32>,
+}
+
+/// Off-diagonal destinations for the rank-one update from each pivot.
+/// Dense columns have quadratically many pairs, so bound the table before
+/// allocating and use the row traversal when fill is too high.
+struct ColumnPlan {
+    input: Vec<u32>,
+    updates: Vec<u32>,
+}
+
+impl ColumnPlan {
+    fn new(
+        pattern: &SymbolicSparseColMat<usize>,
+        inverse: &[usize],
+        col_ptr: &[usize],
+        row_idx: &[usize],
+    ) -> Option<Self> {
+        let mut count = 0usize;
+        for edges in col_ptr.windows(2) {
+            let degree = edges[1] - edges[0] - 1;
+            let pairs = degree.checked_mul(degree.saturating_sub(1))? / 2;
+            count = count.checked_add(pairs)?;
+            if count > row_idx.len().saturating_mul(2) {
+                return None;
+            }
+        }
+        let position = |col: usize, row: usize| {
+            let start = col_ptr[col];
+            let offset = row_idx[start..col_ptr[col + 1]].binary_search(&row).ok()?;
+            Some((start + offset) as u32)
+        };
+        let mut input = Vec::with_capacity(pattern.compute_nnz());
+        for (j, &pj) in inverse.iter().enumerate() {
+            for &i in &pattern.row_idx()[pattern.col_ptr()[j]..pattern.col_ptr()[j + 1]] {
+                let pi = inverse[i];
+                input.push(position(pj.min(pi), pj.max(pi))?);
+            }
+        }
+        let mut updates = Vec::with_capacity(count);
+        for edges in col_ptr.windows(2) {
+            let below = &row_idx[edges[0] + 1..edges[1]];
+            for (i, &col) in below.iter().enumerate() {
+                for &row in &below[i + 1..] {
+                    updates.push(position(col, row)?);
+                }
+            }
+        }
+        Some(Self { input, updates })
+    }
+
+    /// Right-looking Cholesky. Visit one pivot at a time, subtract its
+    /// outer product from the trailing matrix and advance the RHS in place.
+    /// This changes rounding relative to the row traversal.
+    fn solve<T: Lanes>(
+        &self,
+        plan: &SimplicialPlan,
+        values: &[T],
+        rhs: &[T],
+        perm: &[usize],
+        scratch: &mut LinearScratch<T>,
+    ) -> Result<(), LltError> {
+        let LinearScratch { factor, x, .. } = scratch;
+        factor.fill(T::default());
+        for (&slot, &v) in self.input.iter().zip(values) {
+            factor[slot as usize] = v;
+        }
+        for (v, &p) in x.iter_mut().zip(perm) {
+            *v = rhs[p];
+        }
+        let mut next = 0;
+        for (k, bounds) in plan.columns.windows(2).enumerate() {
+            let col = bounds[0] as usize;
+            let end = bounds[1] as usize;
+            let d = factor[col];
+            if !d.positive() {
+                return Err(NonPositivePivot { index: k + 1 }.into());
+            }
+            let inv = d.inv_sqrt();
+            factor[col] = inv;
+            let y = x[k] * inv;
+            x[k] = y;
+            // The entries below the pivot only affect later columns.
+            // Separate them so the compiler can retain the scaled values.
+            let (done, trailing) = factor.split_at_mut(end);
+            let below = &mut done[col + 1..];
+            let rows = &plan.indices[col + 1..end];
+            let mut update = |n: usize| {
+                for i in 0..n {
+                    let j = rows[i] as usize;
+                    let v = below[i] * inv;
+                    below[i] = v;
+                    x[j] -= v * y;
+                    trailing[plan.columns[j] as usize - end] -= v * v;
+                }
+                for i in 0..n {
+                    for j in i + 1..n {
+                        trailing[self.updates[next] as usize - end] -= below[i] * below[j];
+                        next += 1;
+                    }
+                }
+            };
+            // Most columns have at most four entries below the diagonal.
+            match rows.len() {
+                0 => (),
+                1 => update(1),
+                2 => update(2),
+                3 => update(3),
+                4 => update(4),
+                n => update(n),
+            }
+        }
+        debug_assert_eq!(next, self.updates.len());
+        Ok(())
+    }
 }
 
 #[derive(Clone, Default)]
@@ -221,6 +355,68 @@ struct Step {
 }
 
 impl SimplicialPlan {
+    fn new(
+        pattern: &SymbolicSparseColMat<usize>,
+        inverse: &[usize],
+        col_ptr: &[usize],
+        row_idx: &[usize],
+        extended: bool,
+    ) -> Self {
+        // Amortize the update table over multiple reports. A single report
+        // retains the original elimination order and rounding.
+        let elimination = if extended
+            && pattern.ncols() >= 256
+            && let Some(plan) = ColumnPlan::new(pattern, inverse, col_ptr, row_idx)
+        {
+            Elimination::Columns(plan)
+        } else {
+            Elimination::Rows(RowPlan::new(pattern, inverse, col_ptr, row_idx))
+        };
+        Self {
+            columns: col_ptr.iter().map(|&i| i as u32).collect(),
+            indices: row_idx.iter().map(|&i| i as u32).collect(),
+            elimination,
+        }
+    }
+
+    fn factorize_and_forward_solve<T: Lanes>(
+        &self,
+        values: &[T],
+        rhs: &[T],
+        perm: &[usize],
+        scratch: &mut LinearScratch<T>,
+    ) -> Result<(), LltError> {
+        match &self.elimination {
+            Elimination::Rows(plan) => plan.solve(self, values, rhs, perm, scratch),
+            Elimination::Columns(plan) => plan.solve(self, values, rhs, perm, scratch),
+        }
+    }
+
+    fn backward_solve<T: Lanes, F: Copy + Into<T>>(
+        &self,
+        factor: &[F],
+        rhs: &mut [T],
+        perm: &[usize],
+        x: &mut [T],
+    ) {
+        for (k, bounds) in self.columns.windows(2).enumerate().rev() {
+            let col = bounds[0] as usize;
+            let end = bounds[1] as usize;
+            let mut sum = T::default();
+            for (&i, &lik) in self.indices[col + 1..end]
+                .iter()
+                .zip(&factor[col + 1..end])
+                .rev()
+            {
+                sum += lik.into() * x[i as usize];
+            }
+            x[k] = (x[k] - sum) * factor[col].into();
+            rhs[perm[k]] = x[k];
+        }
+    }
+}
+
+impl RowPlan {
     fn new(
         pattern: &SymbolicSparseColMat<usize>,
         inverse: &[usize],
@@ -308,14 +504,13 @@ impl SimplicialPlan {
             rows,
             input,
             steps,
-            columns: col_ptr.iter().map(|&i| i as u32).collect(),
             forward,
-            indices: row_idx.iter().map(|&i| i as u32).collect(),
         }
     }
 
-    fn factorize_and_forward_solve<T: Lanes>(
+    fn solve<T: Lanes>(
         &self,
+        plan: &SimplicialPlan,
         values: &[T],
         rhs: &[T],
         perm: &[usize],
@@ -349,7 +544,7 @@ impl SimplicialPlan {
                     let lkj = work[j] * factor[col];
                     work[j] = T::default();
                     for t in col + 1..pos {
-                        work[self.indices[t] as usize] -= factor[t] * lkj;
+                        work[plan.indices[t] as usize] -= factor[t] * lkj;
                     }
                     d -= lkj * lkj;
                     factor[pos] = lkj;
@@ -369,35 +564,12 @@ impl SimplicialPlan {
             // Both triangular solves multiply by this reciprocal. Fuse
             // the forward solve into factorization while the row is hot.
             let inv = d.inv_sqrt();
-            factor[self.columns[k] as usize] = inv;
+            factor[plan.columns[k] as usize] = inv;
             x[k] = y * inv;
             begin = row.end_input as usize;
             start = row.end_steps as usize;
         }
         Ok(())
-    }
-
-    fn backward_solve<T: Lanes, F: Copy + Into<T>>(
-        &self,
-        factor: &[F],
-        rhs: &mut [T],
-        perm: &[usize],
-        x: &mut [T],
-    ) {
-        for (k, bounds) in self.columns.windows(2).enumerate().rev() {
-            let col = bounds[0] as usize;
-            let end = bounds[1] as usize;
-            let mut sum = T::default();
-            for (&i, &lik) in self.indices[col + 1..end]
-                .iter()
-                .zip(&factor[col + 1..end])
-                .rev()
-            {
-                sum += lik.into() * x[i as usize];
-            }
-            x[k] = (x[k] - sum) * factor[col].into();
-            rhs[perm[k]] = x[k];
-        }
     }
 }
 
@@ -423,10 +595,80 @@ mod tests {
     }
 
     #[test]
+    fn sparse_columns_match_faer_and_reuse_factors_after_a_bad_pivot() {
+        // A chain with short cross-links exercises fill-in, long columns,
+        // and the small column cases in the same factorization.
+        let n = 512;
+        let mut entries = Vec::new();
+        for j in 0..n {
+            entries.push(Triplet::new(j, j, 12.0));
+            for delta in 1..=6 {
+                // A seven-node clique guarantees at least one long column
+                // regardless of the ordering selected by AMD.
+                if j + delta < n
+                    && (j + delta < 7 || delta == 1 || (j % 3 != 0 && matches!(delta, 2 | 5)))
+                {
+                    entries.push(Triplet::new(j + delta, j, -1.0 / delta as f64));
+                }
+            }
+        }
+        let a = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &entries).unwrap();
+        let solver = LinearSolver::new(&a.symbolic().to_owned().unwrap(), true).unwrap();
+        let single = LinearSolver::new(&a.symbolic().to_owned().unwrap(), false).unwrap();
+        assert!(matches!(
+            single.plan,
+            Plan::Simplicial(SimplicialPlan {
+                elimination: Elimination::Rows(_),
+                ..
+            })
+        ));
+        let Plan::Simplicial(plan) = &solver.plan else {
+            panic!("expected sparse matrix")
+        };
+        assert!(matches!(plan.elimination, Elimination::Columns(_)));
+        assert!(plan.columns.windows(2).any(|p| p[1] - p[0] > 5));
+
+        let mut scratch = solver.scratch();
+        let mut values = a.val().to_vec();
+        let b: Vec<_> = (0..n).map(|i| (i as f64 - 17.0) / 3.2).collect();
+        let mut rhs = b.clone();
+        let pivot = a.symbolic().col_ptr()[solver.permutation()[n - 1]];
+        values[pivot] = -1.;
+        assert!(matches!(
+            solver.solve(&values, &mut rhs, &mut scratch),
+            Err(LltError::Numeric(NonPositivePivot {index})) if index == n
+        ));
+        assert_eq!(rhs, b);
+
+        solver.solve(a.val(), &mut rhs, &mut scratch).unwrap();
+        let llt = Llt::try_new_with_symbolic(
+            SymbolicLlt::try_new(a.symbolic(), Side::Lower).unwrap(),
+            a.as_ref(),
+            Side::Lower,
+        )
+        .unwrap();
+        let reference = llt.solve(&Mat::from_fn(n, 1, |i, _| b[i]));
+        let factor = solver.factor(a.val(), &b, scratch).unwrap();
+        let mut pair: Vec<_> = b.iter().map(|&v| Pair([v, -v])).collect();
+        let mut reused = pair.clone();
+        let paired_values: Vec<_> = a.val().iter().map(|&v| Pair([v, v])).collect();
+        let mut workspace = solver.scratch();
+        solver
+            .solve_simplicial(&paired_values, &mut pair, &mut workspace)
+            .unwrap();
+        solver.solve_factored(&factor, &mut reused, &mut workspace);
+        for i in 0..n {
+            assert!((rhs[i] - reference[(i, 0)]).abs() < 1e-12);
+            assert_eq!(pair[i].0, [rhs[i], -rhs[i]]);
+            assert_eq!(reused[i].0, pair[i].0);
+        }
+    }
+
+    #[test]
     fn paired_solves_match_independent_systems_and_flag_either_bad_pivot() {
         let n = 83;
         let a = matrix(n, false);
-        let solver = LinearSolver::new(&a.symbolic().to_owned().unwrap()).unwrap();
+        let solver = LinearSolver::new(&a.symbolic().to_owned().unwrap(), true).unwrap();
         let mut scratch = solver.scratch();
         let mut values: Vec<_> = a.val().iter().map(|&v| Pair([v, v * 1.25])).collect();
         let b: Vec<_> = (0..n).map(|i| Pair([i as f64, 15.0 - i as f64])).collect();
@@ -460,7 +702,7 @@ mod tests {
     fn repeated_solves_and_pivot_recovery_match_faer() {
         for (n, dense) in [(1, false), (83, false), (192, true)] {
             let a = matrix(n, dense);
-            let plan = LinearSolver::new(&a.symbolic().to_owned().unwrap()).unwrap();
+            let plan = LinearSolver::new(&a.symbolic().to_owned().unwrap(), true).unwrap();
             let reference = SymbolicLlt::try_new(a.symbolic(), Side::Lower).unwrap();
             let mut scratch = plan.scratch();
             let last = plan.permutation()[n - 1];
