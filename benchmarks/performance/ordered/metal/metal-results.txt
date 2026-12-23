@@ -1,0 +1,25 @@
+Device Apple M2 Pro unified memory 1
+Metal double shader: program_source:3:25: error: 'double' is not supported in Metal
+kernel void test(device double* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i]=x[i]*x[i]; }
+                        ^
+
+ms for 238 dispatches of 26683 elements
+round,copy_sync,turbulent_sync,turbulent_batch32
+1,55.47863,44.26296,3.02233
+2,38.68292,41.02004,2.87054
+3,38.58392,38.87425,2.78246
+4,40.35404,40.50867,2.81612
+5,53.46808,50.37829,3.29500
+6,52.26229,48.43887,3.60479
+7,43.81583,37.09067,2.59758
+8,39.11100,39.90650,2.77188
+9,38.45625,37.77712,3.18146
+10,36.85562,37.87283,2.60817
+11,37.50733,39.30987,2.72083
+12,36.57379,37.09221,2.75671
+13,36.70625,37.68954,2.59342
+14,54.12700,37.42608,2.77929
+15,41.76083,49.59962,2.87442
+copy_sync median 39.111 ms, 164.332 us per dispatch, min 36.574 ms, max 55.479 ms
+turbulent_sync median 39.310 ms, 165.168 us per dispatch, min 37.091 ms, max 50.378 ms
+turbulent_batch32 median 2.782 ms, 11.691 us per dispatch, min 2.593 ms, max 3.605 ms

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="366" viewBox="0 0 900 366" role="img" aria-labelledby="title description">
+<title id="title">Time to solve 97 hydraulic reports in order</title>
+<desc id="description">The fastest median was 78.45 milliseconds with four CPU workers. The tested counts from two through eight workers met the 100 millisecond goal in the one-day benchmark.</desc>
+<rect width="900" height="366" fill="white"/>
+<g fill="#132f40" font-family="Arial, Helvetica, sans-serif">
+<text x="25" y="33" font-size="21" font-weight="bold">Ordered hydraulic solve by CPU worker count</text>
+<text x="25" y="56" font-size="15">One day · 97 reports · Median of nine runs in milliseconds · Apple M2 Pro · Lower is faster</text>
+<path d="M75 306.0 H854" stroke="#d6e0e5"/><text x="63" y="311.0" text-anchor="end" font-size="14">0</text>
+<path d="M75 268.0 H854" stroke="#d6e0e5"/><text x="63" y="273.0" text-anchor="end" font-size="14">25</text>
+<path d="M75 230.0 H854" stroke="#d6e0e5"/><text x="63" y="235.0" text-anchor="end" font-size="14">50</text>
+<path d="M75 192.0 H854" stroke="#d6e0e5"/><text x="63" y="197.0" text-anchor="end" font-size="14">75</text>
+<path d="M75 154.0 H854" stroke="#d6e0e5"/><text x="63" y="159.0" text-anchor="end" font-size="14">100</text>
+<path d="M75 116.0 H854" stroke="#d6e0e5"/><text x="63" y="121.0" text-anchor="end" font-size="14">125</text>
+<path d="M75 78.0 H854" stroke="#d6e0e5"/><text x="63" y="83.0" text-anchor="end" font-size="14">150</text>
+<rect x="97" y="111.51" width="52" height="194.49" fill="#41617a"/>
+<text x="123" y="131.51" fill="white" text-anchor="middle" font-weight="bold" font-size="14">127.95</text>
+<text x="123" y="327" font-size="15" text-anchor="middle">1</text>
+<rect x="193" y="166.01" width="52" height="139.99" fill="#41617a"/>
+<text x="219" y="186.01" fill="white" text-anchor="middle" font-weight="bold" font-size="14">92.10</text>
+<text x="219" y="327" font-size="15" text-anchor="middle">2</text>
+<rect x="289" y="179.16" width="52" height="126.84" fill="#41617a"/>
+<text x="315" y="199.16" fill="white" text-anchor="middle" font-weight="bold" font-size="14">83.45</text>
+<text x="315" y="327" font-size="15" text-anchor="middle">3</text>
+<rect x="385" y="186.76" width="52" height="119.24" fill="#006a72"/>
+<text x="411" y="206.76" fill="white" text-anchor="middle" font-weight="bold" font-size="14">78.45</text>
+<text x="411" y="327" font-size="15" text-anchor="middle">4</text>
+<rect x="481" y="185.45" width="52" height="120.55" fill="#41617a"/>
+<text x="507" y="205.45" fill="white" text-anchor="middle" font-weight="bold" font-size="14">79.31</text>
+<text x="507" y="327" font-size="15" text-anchor="middle">5</text>
+<rect x="577" y="183.07" width="52" height="122.93" fill="#41617a"/>
+<text x="603" y="203.07" fill="white" text-anchor="middle" font-weight="bold" font-size="14">80.87</text>
+<text x="603" y="327" font-size="15" text-anchor="middle">6</text>
+<rect x="673" y="155.50" width="52" height="150.50" fill="#41617a"/>
+<text x="699" y="175.50" fill="white" text-anchor="middle" font-weight="bold" font-size="14">99.01</text>
+<text x="699" y="327" font-size="15" text-anchor="middle">8</text>
+<rect x="769" y="137.01" width="52" height="168.99" fill="#41617a"/>
+<text x="795" y="173.01" fill="white" text-anchor="middle" font-weight="bold" font-size="14">111.18</text>
+<text x="795" y="327" font-size="15" text-anchor="middle">10</text>
+<path d="M75 154.0 H854" stroke="white" stroke-width="3"/><path d="M75 154.0 H854" stroke="#9e3f19" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="457" y="145.0" text-anchor="middle" fill="#9e3f19" font-size="15" font-weight="bold">100 ms target</text>
+<text x="459" y="353" font-size="15" text-anchor="middle">CPU workers</text>
+</g>
+</svg>

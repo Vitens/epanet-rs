@@ -40,6 +40,9 @@ epanet-rs run <network_file.inp>
 # Run with output file (.json format)
 epanet-rs run <network_file.inp> output.json
 
+# Share each hydraulic step across up to four CPU workers, in time order
+epanet-rs run <network_file.inp> --ordered-threads 4
+
 # Run with parallel solving (for extended period simulations without tanks/controls)
 epanet-rs run <network_file.inp> --parallel
 
@@ -55,21 +58,22 @@ Release builds automatically group Darcy–Weisbach pipes by flow regime so the 
 
 On eligible demand-driven networks, extended-period simulations automatically [reduce the hydraulic matrix](benchmarks/reduction.md) by removing dead ends and combining paths through degree-two junctions. The solver reconstructs all node heads and updates every original link. Changing the order of the calculations can introduce small floating-point differences.
 
-With `--parallel`, eligible demand-driven networks with pipes and throttle valves can also solve two independent reports together. Each report retains its own damping and convergence checks. The solver handles unpaired reports and pivot recovery individually.
+With `--ordered-threads N` or `simulation.solve_hydraulics_ordered(N)`, workers share the pipe calculations within each iteration. Each timestep starts from the previous solution. This option applies to eligible reduced networks and falls back to sequential execution on other networks. The default `solve_hydraulics(false)` uses one worker. See the [ordered performance and accuracy measurements](benchmarks/performance/ordered/README.md).
+
+With `--parallel` or `simulation.solve_hydraulics(true)`, independent reports start from the time-zero solution. Eligible networks with pipes and throttle valves can solve two reports together. Each report retains its own damping and convergence checks. The different starting point can change the converged flows.
 
 The [performance report](output/pdf/EPANET-RS-performance.pdf) compares input reading, initialization and hydraulic solving with EPANET 2.3.5. The [benchmark notes](benchmarks/performance/README.md) link the measurements to individual commits and explain how to reproduce them.
 
 ### Rust API 
 
 ```rust
-use epanet_rs::model::network::Network;
 use epanet_rs::simulation::Simulation;
 
 let mut simulation = Simulation::from_file("test.inp").unwrap();
-let results = match simulation.solve_hydraulics() {
+let results = match simulation.solve_hydraulics(false) {
   Ok(results) => results,
   Err(e) => {
-    error!("Solver failed: {}", e);
+    eprintln!("Solver failed: {}", e);
     std::process::exit(1);
   }
 };

@@ -1,5 +1,7 @@
 # Hydraulic performance on `benchmark.inp`
 
+The [follow-up measurements](ordered/README.md) cover three further changes to the custom solver, including CPU workers that keep timesteps in order, and a Metal GPU experiment.
+
 [Five-page report with charts and tables](../../output/pdf/EPANET-RS-performance.pdf) · [Per-step medians and quartiles](data/summary.csv) · [Raw timings](data/runs.csv) · [Numerical comparisons](data/accuracy.csv)
 
 The one-day simulation is the clearest comparison because all variants solve 97 hydraulic reports. With results kept in memory, EPANET 2.3.5 took **591.14 ms** to solve. At step 12, EPANET-RS took **159.36 ms sequentially** and **38.74 ms in parallel**. Compared with step 00, the sequential and parallel solves were 5.34× and 5.70× as fast.

@@ -8,10 +8,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let input = args.next().ok_or("expected an INP file")?;
     let mut parallel = false;
+    // Historical commits predate the optional ordered worker API.
+    #[cfg(ordered)]
+    let mut workers = None;
     let mut dump = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--parallel" => parallel = true,
+            #[cfg(ordered)]
+            "--ordered-threads" => {
+                workers = Some(args.next().ok_or("missing worker count")?.parse()?)
+            }
             "--dump" => dump = Some(args.next().ok_or("missing dump path")?),
             _ => return Err(format!("unknown argument {arg}").into()),
         }
@@ -22,7 +29,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let loaded = Instant::now();
     simulation.initialize_hydraulics()?;
     let initialized = Instant::now();
+    #[cfg(not(ordered))]
     let result = simulation.solve_hydraulics(parallel)?;
+    #[cfg(ordered)]
+    let result = match workers {
+        Some(n) => simulation.solve_hydraulics_ordered(n)?,
+        None => simulation.solve_hydraulics(parallel)?,
+    };
     let finished = Instant::now();
     std::hint::black_box(&result);
 
