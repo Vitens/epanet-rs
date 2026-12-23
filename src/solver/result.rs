@@ -1,5 +1,6 @@
 //! Container for per-report-step solver results (flows, heads, demands) in user units.
 
+use crate::model::options::SimulationOptions;
 use crate::model::units::{Cfs, FlowUnits, Ft, UnitSystem};
 use crate::solver::state::SolverState;
 use serde::Serialize;
@@ -14,16 +15,35 @@ pub struct SolverResult {
 impl SolverResult {
     pub fn new(n_links: usize, n_nodes: usize, n_steps: usize) -> Self {
         Self {
-            flows: vec![vec![0.0; n_links]; n_steps],
-            heads: vec![vec![0.0; n_nodes]; n_steps],
-            demands: vec![vec![0.0; n_nodes]; n_steps],
+            flows: (0..n_steps).map(|_| vec![0.0; n_links]).collect(),
+            heads: (0..n_steps).map(|_| vec![0.0; n_nodes]).collect(),
+            demands: (0..n_steps).map(|_| vec![0.0; n_nodes]).collect(),
         }
     }
 
     pub fn append(&mut self, state: &SolverState, step: usize) {
-        self.flows[step] = state.flows.clone();
-        self.heads[step] = state.heads.clone();
-        self.demands[step] = state.demands.clone();
+        self.flows[step].clone_from(&state.flows);
+        self.heads[step].clone_from(&state.heads);
+        self.demands[step].clone_from(&state.demands);
+    }
+
+    /// Copy and convert one report in a single pass while its state is hot.
+    pub(crate) fn write_report(
+        state: &SolverState,
+        options: &SimulationOptions,
+        flows: &mut [Cfs],
+        heads: &mut [Ft],
+        demands: &mut [Cfs],
+    ) {
+        fn scale(to: &mut [f64], from: &[f64], factor: f64) {
+            for (dst, src) in to.iter_mut().zip(from) {
+                *dst = src * factor;
+            }
+        }
+        let flow_scale = options.flow_units.per_cfs();
+        scale(flows, &state.flows, flow_scale);
+        scale(heads, &state.heads, options.unit_system.per_feet());
+        scale(demands, &state.demands, flow_scale);
     }
 
     // convert the solver units back to the original units

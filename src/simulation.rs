@@ -34,12 +34,12 @@ use simplelog::{debug, warn};
 use crate::error::{InputError, SolverError};
 use crate::model::network::Network;
 use crate::model::node::NodeType;
-use crate::model::options::HeadlossFormula;
-use crate::model::options::SimulationOptions;
+use crate::model::options::{DemandModel, HeadlossFormula, SimulationOptions};
 use crate::model::units::FlowUnits;
 use crate::solver::hydraulicsolver::HydraulicSolver;
+use crate::solver::plan::SolvePlan;
 use crate::solver::result::SolverResult;
-use crate::solver::state::SolverState;
+use crate::solver::state::{PatternPlan, SolverState};
 
 use crate::model::control::ControlCondition;
 
@@ -130,16 +130,32 @@ impl Simulation {
             return 0;
         };
 
-        let duration = self.network.options.time_options.duration;
-        if self.time >= duration {
+        Self::advance_time(
+            &self.network,
+            state,
+            &mut self.time,
+            self.skip_timesteps,
+            self.network.has_tanks(),
+        )
+    }
+
+    fn advance_time(
+        network: &Network,
+        state: &mut SolverState,
+        time: &mut usize,
+        skip_timesteps: bool,
+        has_tanks: bool,
+    ) -> usize {
+        let duration = network.options.time_options.duration;
+        if *time >= duration {
             return 0;
         }
-        let remaining = duration - self.time;
-        let timestep =
-            Self::calculate_time_step(&self.network, state, self.time, self.skip_timesteps)
-                .min(remaining);
-        state.update_tanks(&self.network, timestep);
-        self.time += timestep;
+        let timestep = Self::calculate_time_step(network, state, *time, skip_timesteps, has_tanks)
+            .min(duration - *time);
+        if has_tanks {
+            state.update_tanks(network, timestep);
+        }
+        *time += timestep;
         timestep
     }
 
@@ -148,30 +164,40 @@ impl Simulation {
     /// Simulations can be run in parallel or sequentially. Parallel mode is only supported for networks without tanks or pressure controls.
     /// Returns a SolverResult containing the flows and heads at each report step.
     pub fn solve_hydraulics(&mut self, parallel: bool) -> Result<SolverResult, SolverError> {
-        // initialize the solver if it is not initialized
-        if self.solver.is_none() {
+        if self
+            .solver
+            .as_ref()
+            .is_none_or(|solver| solver.topology_version != self.network.topology_version)
+        {
             self.initialize_hydraulics()?;
         }
+        let solver = self.solver.as_ref().unwrap();
+        let state = self.state.as_mut().unwrap();
+        state.update_with_network_changes(&mut self.network);
+        solver.check_versions(&self.network, state)?;
 
-        if parallel && !self.network.has_tanks() && !self.network.has_pressure_controls() {
-            return self.solve_parallel();
+        // Network properties cannot change during a run. Reuse the same
+        // assembly indices, geometry and pattern references for every step.
+        let network = &self.network;
+        let plan = SolvePlan::new(solver, network);
+        let patterns = PatternPlan::new(network);
+        let times = &network.options.time_options;
+        let report_steps = times.duration / times.report_timestep + 1;
+        let mut results = SolverResult::new(network.links.len(), network.nodes.len(), report_steps);
+
+        if parallel && plan.tanks.is_empty() && !network.has_pressure_controls() {
+            Self::solve_parallel(solver, network, state, &plan, &patterns, &mut results)?;
+            self.solved = true;
+            return Ok(results);
         } else if parallel {
             warn!(
                 "Networks with tanks or pressure controls cannot be solved in parallel, running sequentially"
             );
         }
 
-        let report_timestep = self.network.options.time_options.report_timestep;
-        let report_steps = (self.network.options.time_options.duration / report_timestep) + 1;
-
-        // Initialize the results vector
-        let mut results = SolverResult::new(
-            self.network.links.len(),
-            self.network.nodes.len(),
-            report_steps,
-        );
-
-        // Run the simulation step by step
+        // Keep the last state intact until convergence, as in run_hydraulics.
+        let mut scratch = solver.scratch();
+        let mut next = state.clone();
         loop {
             let t = self.time;
             debug!(
@@ -180,71 +206,88 @@ impl Simulation {
                 (t % 3600) / 60,
                 t % 60
             );
-            let t = self.run_hydraulics()?;
-            // Append the results to the SolverResult if the time step is a report step
-            if t % report_timestep == 0 {
-                results.append(self.state.as_ref().unwrap(), t / report_timestep);
+            patterns.apply(state, network, t);
+            state.apply_controls(network, t);
+            next.reset_for_patterns(state);
+            next.demands.copy_from_slice(&state.demands);
+            if network.options.demand_model == DemandModel::PDA {
+                next.demand_flows.copy_from_slice(&state.demand_flows);
             }
-            // Advance the time step, returns 0 if the simulation is complete
-            let dt = self.next_hydraulic_timestep();
-            if dt == 0 {
+            solver.solve_step(network, &mut next, &plan, &mut scratch)?;
+            std::mem::swap(state, &mut next);
+            self.solved = true;
+            if t % times.report_timestep == 0 {
+                let step = t / times.report_timestep;
+                SolverResult::write_report(
+                    state,
+                    &network.options,
+                    &mut results.flows[step],
+                    &mut results.heads[step],
+                    &mut results.demands[step],
+                );
+            }
+            if Self::advance_time(
+                network,
+                state,
+                &mut self.time,
+                self.skip_timesteps,
+                !plan.tanks.is_empty(),
+            ) == 0
+            {
                 break;
             }
         }
-        self.solved = true;
-
-        // Convert the units of the results to the original units
-        results.convert_units(
-            &self.network.options.flow_units,
-            &self.network.options.unit_system,
-        );
         Ok(results)
     }
 
-    /// Solves the hydraulics in parallel, only supported for networks without tanks or pressure controls.
-    fn solve_parallel(&mut self) -> Result<SolverResult, SolverError> {
-        let solver = self.solver.as_ref().ok_or(SolverError::NotInitialized)?;
-        let state = self.state.as_mut().unwrap();
-
-        // parallel solve is only supported for networks without tanks or pressure controls, so we only use the report timestep to determine the number of steps
-        let report_timestep = self.network.options.time_options.report_timestep;
-        let report_steps = (self.network.options.time_options.duration / report_timestep) + 1;
-
-        // Initialize the results vector
-        let mut results = SolverResult::new(
-            self.network.links.len(),
-            self.network.nodes.len(),
-            report_steps,
+    /// Independent steps all start from the converged time-zero state.
+    fn solve_parallel(
+        solver: &HydraulicSolver,
+        network: &Network,
+        state: &mut SolverState,
+        plan: &SolvePlan,
+        patterns: &PatternPlan,
+        results: &mut SolverResult,
+    ) -> Result<(), SolverError> {
+        patterns.apply(state, network, 0);
+        let mut initial = state.clone();
+        solver.solve_step(network, &mut initial, plan, &mut solver.scratch())?;
+        SolverResult::write_report(
+            &initial,
+            &network.options,
+            &mut results.flows[0],
+            &mut results.heads[0],
+            &mut results.demands[0],
         );
 
-        // First solve the first time step, and use that as the initial state for the parallel solve
-        // allowing for faster convergence.
-        state.apply_patterns(&self.network, 0);
-        let initial_state = solver.solve(&self.network, state)?;
-        results.append(&initial_state, 0);
-
-        // Solve the remaining time steps in parallel
-        let par_results: Vec<Result<SolverState, SolverError>> = (1..report_steps)
-            .into_par_iter()
-            .map(|step| {
-                let mut state = initial_state.clone();
-                state.apply_patterns(&self.network, step * report_timestep);
-                solver.solve(&self.network, &state)
-            })
-            .collect();
-
-        // update the results vector with the parallel solve results
-        for (step, step_result) in par_results.into_iter().enumerate() {
-            results.append(&step_result?, step + 1);
+        let steps = results.flows.len() - 1;
+        if steps == 0 {
+            return Ok(());
         }
-        self.solved = true;
-
-        // Convert the units of the results to the original units
-        results.convert_units(
-            &self.network.options.flow_units,
-            &self.network.options.unit_system,
-        );
-        Ok(results)
+        // A Rayon task can process several reports in its own scratch
+        // space. Write directly to disjoint rows and propagate the first
+        // error in report order, regardless of worker completion order.
+        let error = results.flows[1..=steps]
+            .par_iter_mut()
+            .zip(&mut results.heads[1..=steps])
+            .zip(&mut results.demands[1..=steps])
+            .enumerate()
+            .map_init(
+                || (solver.scratch(), initial.clone()),
+                |(scratch, working), (i, ((flows, heads), demands))| {
+                    let time = (i + 1) * network.options.time_options.report_timestep;
+                    working.reset_for_patterns(&initial);
+                    patterns.apply(working, network, time);
+                    solver.solve_step(network, working, plan, scratch)?;
+                    SolverResult::write_report(working, &network.options, flows, heads, demands);
+                    Ok(())
+                },
+            )
+            .find_map_first(Result::err);
+        if let Some(err) = error {
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Calculates the time step for the next hydraulic time step.
@@ -254,16 +297,13 @@ impl Simulation {
         state: &SolverState,
         current_time: usize,
         skip_timesteps: bool,
+        has_tanks: bool,
     ) -> usize {
         let times = &network.options.time_options;
         let clocktime = (current_time + times.start_clocktime) % (24 * 3600);
 
         // if there are no controls, tanks, or quality, and the skip_timesteps flag is set, return the report timestep
-        if network.controls.is_empty()
-            && !network.has_tanks()
-            && !network.has_quality()
-            && skip_timesteps
-        {
+        if network.controls.is_empty() && !has_tanks && !network.has_quality() && skip_timesteps {
             return times.report_timestep;
         }
 

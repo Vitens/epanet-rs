@@ -8,7 +8,37 @@ use crate::model::options::DemandModel;
 use crate::model::valve::ValveType;
 use crate::solver::hydraulicsolver::HydraulicSolver;
 use crate::solver::matrix::ResistanceCoefficients;
+use crate::solver::plan::{Endpoints, SolvePlan};
 use crate::solver::state::SolverState;
+
+impl Endpoints {
+    /// Called only for enabled links. An unnumbered endpoint is then a
+    /// fixed head and its matrix term moves to the right-hand side.
+    #[inline]
+    pub(super) fn add_rhs(
+        &self,
+        rhs: &mut [f64],
+        unknowns: &[Option<usize>],
+        heads: &[f64],
+        residual: f64,
+        g_inv: f64,
+    ) {
+        let u = unknowns[self.start];
+        let v = unknowns[self.end];
+        if let Some(row) = u {
+            rhs[row] -= residual;
+            if v.is_none() {
+                rhs[row] += g_inv * heads[self.end];
+            }
+        }
+        if let Some(row) = v {
+            rhs[row] += residual;
+            if u.is_none() {
+                rhs[row] += g_inv * heads[self.start];
+            }
+        }
+    }
+}
 
 impl HydraulicSolver {
     // Assemble the Jacobian matrix and the right-hand side vector for the system of equations
@@ -25,27 +55,60 @@ impl HydraulicSolver {
         excess_flows: &[f64],
         grounded_nodes: &[bool],
     ) {
-        // assemble the contributions from the links
-        self.link_contributions(network, state, values, rhs, link_coefficients, excess_flows);
-        // assemble the contributions from the emitters
-        self.emitter_contributions(network, state, values, rhs);
+        let plan = SolvePlan::new(self, network);
+        self.assemble_prepared(
+            network,
+            state,
+            &plan,
+            values,
+            rhs,
+            link_coefficients,
+            excess_flows,
+        );
+        self.grounded_node_contributions(values, grounded_nodes);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn assemble_prepared(
+        &self,
+        network: &Network,
+        state: &mut SolverState,
+        plan: &SolvePlan,
+        values: &mut [f64],
+        rhs: &mut [f64],
+        link_coefficients: &mut ResistanceCoefficients,
+        excess_flows: &[f64],
+    ) {
+        self.link_contributions(
+            network,
+            state,
+            plan,
+            values,
+            rhs,
+            link_coefficients,
+            excess_flows,
+        );
+        self.emitter_contributions(network, state, values, rhs, &plan.emitters);
         // if Pressure Dependent Analysis, assemble the contributions from the pressure dependent demand
         if network.options.demand_model == DemandModel::PDA {
             self.demand_contributions(network, state, values, rhs);
         }
 
-        // update the contributions from the nodes
-        self.node_contributions(network, state, rhs);
-
-        // add virtual reservoir connections for grounded nodes
-        self.grounded_node_contributions(values, grounded_nodes);
+        let demands = if network.options.demand_model == DemandModel::PDA {
+            &state.demand_flows
+        } else {
+            &state.demands
+        };
+        for (entry, &i) in rhs.iter_mut().zip(&plan.unknowns) {
+            *entry -= demands[i];
+        }
     }
 
     /// For nodes grounded to a virtual reservoir at elevation 0, add a small
     /// conductance (SMALL_VALUE) to the diagonal. This effectively pins the head
     /// at 0, equivalent to a direct connection to a reservoir, making the matrix
     /// non-singular for disconnected or ill-conditioned sub-networks.
-    fn grounded_node_contributions(&self, values: &mut [f64], grounded_nodes: &[bool]) {
+    pub(super) fn grounded_node_contributions(&self, values: &mut [f64], grounded_nodes: &[bool]) {
         for (i, &grounded) in grounded_nodes.iter().enumerate() {
             if grounded && let Some(row) = self.node_rows[i] {
                 values[row] += SMALL_VALUE;
@@ -53,27 +116,12 @@ impl HydraulicSolver {
         }
     }
 
-    fn node_contributions(&self, network: &Network, state: &mut SolverState, rhs: &mut [f64]) {
-        for (i, node) in network.nodes.iter().enumerate() {
-            // skip disabled nodes
-            if node.disabled {
-                continue;
-            }
-            if let NodeType::Junction(_) = &node.node_type {
-                let idx = self.node_to_unknown[i].unwrap();
-                if network.options.demand_model == DemandModel::PDA {
-                    rhs[idx] -= state.demand_flows[i];
-                } else {
-                    rhs[idx] -= state.demands[i];
-                }
-            }
-        }
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn link_contributions(
         &self,
         network: &Network,
         state: &mut SolverState,
+        plan: &SolvePlan,
         values: &mut [f64],
         rhs: &mut [f64],
         link_coefficients: &mut ResistanceCoefficients,
@@ -82,10 +130,37 @@ impl HydraulicSolver {
         // viscosity is a global option, compute it once per assembly
         let viscosity = network.options.kinematic_viscosity();
 
-        // iterate over the links
-        for (i, link) in network.links.iter().enumerate() {
-            // skip links with disabled nodes
-            if network.nodes[link.start_node].disabled || network.nodes[link.end_node].disabled {
+        crate::model::pipe::PipeLoss::batch::<1>(
+            &plan.batched_pipes,
+            &state.resistances,
+            &state.statuses,
+            |i, _| state.flows[i],
+            |i, _, coeff| (link_coefficients.g_inv[i], link_coefficients.y[i]) = coeff,
+        );
+        // Preserve the original accumulation order, including parallel pipes.
+        for (i, prepared) in plan.interior.iter().enumerate() {
+            if let Some(p) = prepared {
+                let q = state.flows[i];
+                if let Some(loss) = p.loss {
+                    (link_coefficients.g_inv[i], link_coefficients.y[i]) = loss.coefficients(
+                        q,
+                        state.resistances[i],
+                        state.settings[i],
+                        state.statuses[i],
+                    );
+                }
+                let g_inv = link_coefficients.g_inv[i];
+                let y = link_coefficients.y[i];
+                values[p.diag_u as usize] += g_inv;
+                rhs[p.u as usize] -= q - y;
+                values[p.diag_v as usize] += g_inv;
+                rhs[p.v as usize] += q - y;
+                values[p.off_diag as usize] -= g_inv;
+                continue;
+            }
+
+            let link = &network.links[i];
+            if plan.endpoints[i].disabled {
                 continue;
             }
 
@@ -134,22 +209,21 @@ impl HydraulicSolver {
             let u = self.node_to_unknown[link.start_node];
             let v = self.node_to_unknown[link.end_node];
 
-            if let Some(i) = u {
-                values[csc_index.diag_u.unwrap()] += coefficients.g_inv;
-                rhs[i] -= q - coefficients.y;
-                if network.nodes[link.end_node].is_fixed() {
-                    rhs[i] += coefficients.g_inv * state.heads[link.end_node];
-                }
+            plan.endpoints[i].add_rhs(
+                rhs,
+                &self.node_to_unknown,
+                &state.heads,
+                q - coefficients.y,
+                coefficients.g_inv,
+            );
+            if let Some(diag) = csc_index.diag_u {
+                values[diag] += coefficients.g_inv;
             }
-            if let Some(j) = v {
-                values[csc_index.diag_v.unwrap()] += coefficients.g_inv;
-                rhs[j] += q - coefficients.y;
-                if network.nodes[link.start_node].is_fixed() {
-                    rhs[j] += coefficients.g_inv * state.heads[link.start_node];
-                }
+            if let Some(diag) = csc_index.diag_v {
+                values[diag] += coefficients.g_inv;
             }
-            if let (Some(_i), Some(_j)) = (u, v) {
-                values[csc_index.off_diag.unwrap()] -= coefficients.g_inv;
+            if let Some(off_diag) = csc_index.off_diag {
+                values[off_diag] -= coefficients.g_inv;
             }
 
             // apply the upstream/downstream modifications to the nodes (for PSV/PRV valves)
@@ -171,16 +245,11 @@ impl HydraulicSolver {
         state: &mut SolverState,
         values: &mut [f64],
         rhs: &mut [f64],
+        emitters: &[usize],
     ) {
-        // iterate over emitters
-        for (i, node) in network.nodes.iter().enumerate() {
-            if node.disabled {
-                continue;
-            }
-
-            if let NodeType::Junction(junction) = &node.node_type
-                && junction.emitter_coefficient > 0.0
-            {
+        for &i in emitters {
+            let node = &network.nodes[i];
+            if let NodeType::Junction(junction) = &node.node_type {
                 // get the index for the diagonal entry in the Jacobian matrix
                 let row = self.node_rows[i].unwrap();
                 // get the index for the unknown node in the RHS vector
