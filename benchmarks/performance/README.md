@@ -1,5 +1,7 @@
 # Hydraulic performance on `benchmark.inp`
 
+The [commit-by-commit guide](commit-guide.md) explains the solver changes through `6263591`, with links to the source and a file inventory for each revision. The [illustrated PDF](../../output/pdf/EPANET-RS-commit-guide.pdf) includes a clickable commit index.
+
 [Eight-page performance report](../../output/pdf/EPANET-RS-performance.pdf) · [Single-thread results](ordered/serial/README.md) · [Worker counts and GPU experiment](ordered/README.md)
 
 The [Agadir1 study](agadir/README.md) covers two later improvements for large networks with pressure valves. Ordered solve time fell from 706.40 to 542.00 ms, with all reports inside the strict EPANET tolerance.
