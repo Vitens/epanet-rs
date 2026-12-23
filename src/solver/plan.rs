@@ -2,10 +2,11 @@
 //! at the start of each simulation, since properties can change without a
 //! change in topology (e.g. pipe geometry, emitters, viscosity or patterns).
 
-use crate::model::link::PassiveLink;
+use crate::model::link::{LinkType, PassiveLink};
 use crate::model::network::Network;
 use crate::model::node::NodeType;
 use crate::model::pipe::PipeLoss;
+use crate::model::valve::ValveType;
 use crate::solver::hydraulicsolver::HydraulicSolver;
 
 /// A pipe or throttle valve between unknown heads has exactly five scatter
@@ -50,11 +51,55 @@ pub(super) struct Endpoints {
     pub passive: bool,
 }
 
+/// Only PRVs and PSVs read excess flow, at their regulated endpoint.
+/// Include all such endpoints even when a valve starts inactive.
+pub(super) struct PressureBalance {
+    pub node: usize,
+    pub incident: Vec<(usize, bool)>, // (link, incoming), in network order
+}
+
+impl PressureBalance {
+    fn prepare(network: &Network, endpoints: &[Endpoints]) -> Vec<Self> {
+        let mut balances = Vec::new();
+        if !network.contains_pressure_control_valve {
+            return balances;
+        }
+        let mut index = vec![None; network.nodes.len()];
+        for link in &network.links {
+            let LinkType::Valve(valve) = &link.link_type else {
+                continue;
+            };
+            let node = match valve.valve_type {
+                ValveType::PRV => link.end_node,
+                ValveType::PSV => link.start_node,
+                _ => continue,
+            };
+            if index[node].is_none() {
+                index[node] = Some(balances.len());
+                balances.push(Self {
+                    node,
+                    incident: Vec::new(),
+                });
+            }
+        }
+        for (i, e) in endpoints.iter().enumerate() {
+            if let Some(j) = index[e.start] {
+                balances[j].incident.push((i, false));
+            }
+            if let Some(j) = index[e.end] {
+                balances[j].incident.push((i, true));
+            }
+        }
+        balances
+    }
+}
+
 pub(crate) struct SolvePlan {
     pub(super) reduction: Option<Box<super::reduction::Reduction>>,
     pub(super) interior: Vec<Option<InteriorLink>>,
     pub(super) batched_pipes: Vec<(usize, PipeLoss)>,
     pub(super) endpoints: Vec<Endpoints>,
+    pub(super) pressure_balances: Vec<PressureBalance>,
     pub(super) unknowns: Vec<usize>,
     pub(super) emitters: Vec<usize>,
     pub(crate) tanks: Vec<usize>,
@@ -121,6 +166,7 @@ impl SolvePlan {
         Self {
             reduction: None,
             interior,
+            pressure_balances: PressureBalance::prepare(network, &endpoints),
             endpoints,
             batched_pipes: pipes,
             unknowns,

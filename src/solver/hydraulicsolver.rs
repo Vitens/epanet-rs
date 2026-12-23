@@ -311,8 +311,8 @@ impl HydraulicSolver {
                 values.fill(0.0);
                 rhs.fill(0.0);
 
-                if network.contains_pressure_control_valve {
-                    self.calculate_excess_flows(network, state, excess_flows);
+                if !plan.pressure_balances.is_empty() {
+                    Self::calculate_excess_flows(network, state, plan, excess_flows);
                 }
 
                 self.assemble_prepared(
@@ -414,25 +414,27 @@ impl HydraulicSolver {
     }
 
     fn calculate_excess_flows(
-        &self,
         network: &Network,
         state: &SolverState,
+        plan: &SolvePlan,
         excess_flows: &mut [Cfs],
     ) {
-        for (i, emitter_flow) in state.emitter_flows.iter().enumerate() {
-            excess_flows[i] = -emitter_flow;
-        }
-        for (i, demand) in state.demands.iter().enumerate() {
-            if network.options.demand_model == DemandModel::PDA {
-                excess_flows[i] -= state.demand_flows[i];
-            } else {
-                excess_flows[i] -= demand;
+        let demands = if network.options.demand_model == DemandModel::PDA {
+            &state.demand_flows
+        } else {
+            &state.demands
+        };
+        for balance in &plan.pressure_balances {
+            let node = balance.node;
+            let mut excess = -state.emitter_flows[node] - demands[node];
+            for &(link, incoming) in &balance.incident {
+                if incoming {
+                    excess += state.flows[link];
+                } else {
+                    excess -= state.flows[link];
+                }
             }
-        }
-        for (i, link) in network.links.iter().enumerate() {
-            let q = state.flows[i];
-            excess_flows[link.start_node] -= q;
-            excess_flows[link.end_node] += q;
+            excess_flows[node] = excess;
         }
     }
 
@@ -668,6 +670,53 @@ impl HydraulicSolver {
             total_demand: sum_demand,
             total_supply: sum_supply,
             error,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valve_balances_match_full_accumulation_in_both_demand_models() {
+        let mut network = Network::from_file("tests/valves2.inp").unwrap();
+        let solver = HydraulicSolver::new(&network).unwrap();
+        let plan = SolvePlan::new(&solver, &network);
+        let mut state = SolverState::new_with_initial_values(&network);
+        let nodes = [network.node_map["PRV-o"], network.node_map["7"]];
+        assert_eq!(plan.pressure_balances.len(), nodes.len());
+        for (i, q) in state.flows.iter_mut().enumerate() {
+            *q = (i as f64 - 5.0) / 3.0;
+        }
+        state.demands.fill(0.52);
+        state.demand_flows.fill(0.23);
+        state.emitter_flows.fill(0.17);
+        for model in [DemandModel::DDA, DemandModel::PDA] {
+            network.options.demand_model = model;
+            let mut actual = vec![f64::NAN; network.nodes.len()];
+            HydraulicSolver::calculate_excess_flows(&network, &state, &plan, &mut actual);
+            for (i, &value) in actual.iter().enumerate() {
+                if !nodes.contains(&i) {
+                    assert!(value.is_nan());
+                    continue;
+                }
+                let mut expected = -state.emitter_flows[i]
+                    - if network.options.demand_model == DemandModel::PDA {
+                        state.demand_flows[i]
+                    } else {
+                        state.demands[i]
+                    };
+                for (link, &flow) in network.links.iter().zip(&state.flows) {
+                    if link.start_node == i {
+                        expected -= flow;
+                    }
+                    if link.end_node == i {
+                        expected += flow;
+                    }
+                }
+                assert_eq!(value.to_bits(), expected.to_bits());
+            }
         }
     }
 }
