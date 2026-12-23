@@ -2,6 +2,8 @@
 //! Only the linearized system is reduced. All physical links still use their
 //! own head loss law, and the full-network Newton convergence test is unchanged.
 
+mod ordered;
+
 use super::lanes::Lanes;
 use super::linear::{LinearScratch, LinearSolver};
 use super::matrix::{find_csc_index, lower_pattern};
@@ -23,6 +25,7 @@ struct Branch {
 }
 
 // Path segments are contiguous, oriented from path.start to path.end.
+#[derive(Clone, Copy)]
 struct Segment {
     link: usize,
     end: usize,
@@ -58,7 +61,66 @@ pub(super) struct Workspace<T> {
     prefix: Vec<[T; 2]>,
 }
 
+impl Path {
+    #[inline]
+    fn accumulate<T: Lanes>(
+        &self,
+        w: &mut Workspace<T>,
+        heads: &[T],
+        conductance: T,
+        offset: T,
+        d: T,
+    ) {
+        // Q = (H_start - H_end + s)/r. The downstream endpoint receives
+        // Q - d. A path returning to its start only adds its demand.
+        if let Some((v, _)) = self.v {
+            w.rhs[v] -= d;
+        }
+        if self.start == self.end {
+            return;
+        }
+        if let Some((u, diag)) = self.u {
+            w.values[diag] += conductance;
+            w.rhs[u] -= offset;
+            if self.v.is_none() {
+                w.rhs[u] += conductance * heads[self.end];
+            }
+        }
+        if let Some((v, diag)) = self.v {
+            w.values[diag] += conductance;
+            w.rhs[v] += offset;
+            if self.u.is_none() {
+                w.rhs[v] += conductance * heads[self.start];
+            }
+        }
+        if let Some(off) = self.off {
+            w.values[off] -= conductance;
+        }
+    }
+}
+
 impl Reduction {
+    fn clear_matrix<T: Lanes>(&self, w: &mut Workspace<T>) {
+        for (rhs, &node) in w.rhs.iter_mut().zip(&self.core) {
+            *rhs = T::default() - w.withdrawals[node];
+        }
+        w.values.fill(T::default());
+    }
+
+    fn solve_core<T: Lanes>(&self, w: &mut Workspace<T>, heads: &mut [T]) -> bool {
+        if let (Some(solver), Some(linear)) = (&self.solver, &mut w.linear)
+            && solver
+                .solve_simplicial(&w.values, &mut w.rhs, linear)
+                .is_err()
+        {
+            return false;
+        }
+        for (&node, &h) in self.core.iter().zip(&w.rhs) {
+            heads[node] = h;
+        }
+        true
+    }
+
     pub(super) fn new(network: &Network, plan: &SolvePlan, state: &SolverState) -> Option<Self> {
         if network.options.demand_model != DemandModel::DDA
             || !network.controls.is_empty()
@@ -339,10 +401,7 @@ impl Reduction {
         if !g.iter().fold(true, |ok, &v| ok & v.valid_conductance()) {
             return false;
         }
-        for (rhs, &node) in w.rhs.iter_mut().zip(&self.core) {
-            *rhs = T::default() - w.withdrawals[node];
-        }
-        w.values.fill(T::default());
+        self.clear_matrix(w);
         let mut begin = 0;
         for path in &self.paths {
             // Q is the flow entering a path, d the interior demand so far.
@@ -364,45 +423,13 @@ impl Reduction {
             }
 
             begin = path.last + 1;
-            // Q = (H_start - H_end + s)/r. The downstream endpoint receives
-            // Q - d. A path returning to its start only adds its demand.
             let conductance = r.recip();
-            let offset = s * conductance;
-            if let Some((v, _)) = path.v {
-                w.rhs[v] -= d;
-            }
-            if path.start == path.end {
-                continue;
-            }
-            if let Some((u, diag)) = path.u {
-                w.values[diag] += conductance;
-                w.rhs[u] -= offset;
-                if path.v.is_none() {
-                    w.rhs[u] += conductance * heads[path.end];
-                }
-            }
-            if let Some((v, diag)) = path.v {
-                w.values[diag] += conductance;
-                w.rhs[v] += offset;
-                if path.u.is_none() {
-                    w.rhs[v] += conductance * heads[path.start];
-                }
-            }
-            if let Some(off) = path.off {
-                w.values[off] -= conductance;
-            }
+            path.accumulate(w, heads, conductance, s * conductance, d);
         }
-        if let (Some(solver), Some(linear)) = (&self.solver, &mut w.linear)
-            && solver
-                .solve_simplicial(&w.values, &mut w.rhs, linear)
-                .is_err()
-        {
+        if !self.solve_core(w, heads) {
             return false;
         }
         // Recover path interiors before descending into the attached trees.
-        for (&node, &h) in self.core.iter().zip(&w.rhs) {
-            heads[node] = h;
-        }
         let mut begin = 0;
         for path in &self.paths {
             let [r, s] = w.prefix[path.last];

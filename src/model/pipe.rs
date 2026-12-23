@@ -220,21 +220,30 @@ impl PipeLoss {
 
         // Use interpolating polynomials by E. Dunlop for transition flow (2000 < Re < 4000)
         } else {
-            let y2 = self.scaled_roughness + AB;
-            // let y3 = A9 * y2.ln();
-            let y3 = A9 * fastapprox::fast::ln(y2 as f32) as f64;
-            let fa = 1.0 / (y3 * y3);
-            let fb = (2.0 + AC / (y2 * y3)) * fa;
-            let r = w / A2;
-            let x1 = 7.0 * fa - fb;
-            let x2 = 0.128 - 17.0 * fa + 2.5 * fb;
-            let x3 = -0.128 + 13.0 * fa - (fb + fb);
-            let x4 = 0.032 - 3.0 * fa + 0.5 * fb;
-            let f = x1 + r * (x2 + r * (x3 + r * x4));
-            let dfdq = (x2 + r * (2.0 * x3 + r * 3.0 * x4)) / s / A2;
-
-            (f, dfdq)
+            Self::transitional(q, s, self.transition_coefficients())
         }
+    }
+
+    #[inline]
+    fn transition_coefficients(&self) -> [f64; 4] {
+        let y2 = self.scaled_roughness + AB;
+        let y3 = A9 * fastapprox::fast::ln(y2 as f32) as f64;
+        let fa = 1.0 / (y3 * y3);
+        let fb = (2.0 + AC / (y2 * y3)) * fa;
+        let x1 = 7.0 * fa - fb;
+        let x2 = 0.128 - 17.0 * fa + 2.5 * fb;
+        let x3 = -0.128 + 13.0 * fa - (fb + fb);
+        let x4 = 0.032 - 3.0 * fa + 0.5 * fb;
+        [x1, x2, x3, x4]
+    }
+
+    #[inline(always)]
+    fn transitional(q: f64, s: f64, [x1, x2, x3, x4]: [f64; 4]) -> (f64, f64) {
+        let r = (q / s) / A2;
+        let f = x1 + r * (x2 + r * (x3 + r * x4));
+        let dfdq = (x2 + r * (2.0 * x3 + r * 3.0 * x4)) / s / A2;
+
+        (f, dfdq)
     }
 
     pub(crate) fn supports_batch(&self) -> bool {
@@ -317,6 +326,126 @@ impl PipeLoss {
         for &id in chunks.remainder() {
             let (i, lane, pipe, q) = entry(id);
             store(i, lane, pipe.nonlinear(q, resistances[i], TURBULENT));
+        }
+    }
+}
+
+/// Constant Darcy-Weisbach parameters for open, unchecked pipes in a
+/// passive network. The indices refer to the order used by the reduction.
+#[derive(Default)]
+pub(crate) struct FixedPipes {
+    pipes: Vec<OpenPipe>,
+    transition: Vec<[f64; 4]>,
+    minor_losses: Vec<(usize, PipeLoss, f64)>,
+}
+
+struct OpenPipe {
+    index: usize,
+    scale: f64,
+    roughness: f64,
+    resistance: f64,
+    linear: f64,
+    inverse: f64,
+}
+
+impl OpenPipe {
+    #[inline(always)]
+    fn turbulent(&self, flow: f64) -> (f64, f64) {
+        let p = PipeLoss {
+            viscosity_diameter: self.scale,
+            scaled_roughness: self.roughness,
+            minor_loss: 0.0,
+            headloss_formula: HeadlossFormula::DarcyWeisbach,
+            check_valve: false,
+        };
+        p.nonlinear(flow, self.resistance, true)
+    }
+}
+
+impl FixedPipes {
+    pub(crate) fn new(items: impl Iterator<Item = (usize, PipeLoss, f64)>) -> Self {
+        let mut pipes = Vec::with_capacity(items.size_hint().0);
+        let mut transition = Vec::with_capacity(items.size_hint().0);
+        let mut minor_losses = Vec::new();
+        for (index, pipe, resistance) in items {
+            debug_assert!(pipe.supports_batch());
+            if pipe.minor_loss != 0.0 {
+                minor_losses.push((index, pipe, resistance));
+                continue;
+            }
+            let scale = pipe.viscosity_diameter;
+            let linear = 16.0 * PI * scale * resistance;
+            pipes.push(OpenPipe {
+                index,
+                scale,
+                roughness: pipe.scaled_roughness,
+                resistance,
+                linear,
+                inverse: linear.recip(),
+            });
+            transition.push(pipe.transition_coefficients());
+        }
+        Self {
+            pipes,
+            transition,
+            minor_losses,
+        }
+    }
+
+    pub(crate) fn eval(&self, flow: &[f64], g: &mut [f64], y: &mut [f64]) {
+        const BLOCK: usize = 256;
+        let mut transition = [0u8; BLOCK];
+        let mut turbulent = [0u8; BLOCK];
+        for (block, coefficients) in self.pipes.chunks(BLOCK).zip(self.transition.chunks(BLOCK)) {
+            let (mut n_transition, mut n_turbulent) = (0, 0);
+            for (j, p) in block.iter().enumerate() {
+                let q = flow[p.index];
+                // Write the cheap laminar result during classification. Keep
+                // the multiply and divide for the scalar law's rounding.
+                g[p.index] = p.inverse;
+                y[p.index] = q * p.linear / p.linear;
+                let laminar = q.abs() <= A2 * p.scale;
+                let high = q.abs() / p.scale >= A1;
+                // Both writes go to free slots. Advance only the queue
+                // whose result needs to replace the laminar estimate.
+                transition[n_transition] = j as u8;
+                turbulent[n_turbulent] = j as u8;
+                n_transition += usize::from(!laminar & !high);
+                n_turbulent += usize::from(!laminar & high);
+            }
+            for &id in &transition[..n_transition] {
+                let p = &block[id as usize];
+                let q = flow[p.index];
+                let a = q.abs();
+                let (f, d) = PipeLoss::transitional(a, p.scale, coefficients[id as usize]);
+                let r1 = f * p.resistance;
+                let grad = 2.0 * r1 * a + d * p.resistance * a.powi(2);
+                g[p.index] = grad.recip();
+                y[p.index] = r1 * a * q / grad;
+            }
+            const WIDTH: usize = 4;
+            let mut chunks = turbulent[..n_turbulent].chunks_exact(WIDTH);
+            for chunk in &mut chunks {
+                let input: [_; WIDTH] = std::array::from_fn(|j| {
+                    let p = &block[chunk[j] as usize];
+                    (p, flow[p.index])
+                });
+                let mut out = [(0.0, 0.0); WIDTH];
+                for j in 0..WIDTH {
+                    out[j] = input[j].0.turbulent(input[j].1);
+                }
+                for j in 0..WIDTH {
+                    let i = input[j].0.index;
+                    (g[i], y[i]) = out[j];
+                }
+            }
+            for &id in chunks.remainder() {
+                let p = &block[id as usize];
+                (g[p.index], y[p.index]) = p.turbulent(flow[p.index]);
+            }
+        }
+        for &(i, p, r) in &self.minor_losses {
+            (g[i], y[i]) = p.dw_coefficients(flow[i], r);
         }
     }
 }
@@ -414,5 +543,48 @@ mod tests {
     fn batched_dw_matches_scalar_for_mixed_regimes_and_tail() {
         check_batch::<1>();
         check_batch::<2>();
+    }
+
+    #[test]
+    fn prepared_open_pipes_match_scalar_with_sparse_indices() {
+        let n = 1351;
+        let mut flows = vec![0.0; n];
+        let mut items = Vec::new();
+        let mut expected = vec![(0.0f64, 0.0f64); n];
+        let mut g = vec![0.0; n];
+        let mut y = vec![0.0; n];
+        for i in (0..n).step_by(2) {
+            let s = 1e-5 + i as f64 * 1e-8;
+            let p = PipeLoss {
+                headloss_formula: HeadlossFormula::DarcyWeisbach,
+                check_valve: false,
+                minor_loss: if i % 17 == 0 { 0.15 } else { 0.0 },
+                scaled_roughness: i as f64 * 1e-6,
+                viscosity_diameter: s,
+            };
+            let r = 100.0 + i as f64;
+            items.push((i, p, r));
+        }
+        let prepared = FixedPipes::new(items.iter().copied());
+        let ratios = [0.0, -0.0, A2, -A2, 2100.0, -2320.0, A1, -4123.0, 12654.0];
+        for offset in 0..ratios.len() {
+            for &(i, p, r) in &items {
+                flows[i] = p.viscosity_diameter * ratios[(i + offset) % ratios.len()];
+                expected[i] = p.coefficients(flows[i], r, LinkStatus::Open);
+            }
+            prepared.eval(&flows, &mut g, &mut y);
+            for i in 0..n {
+                assert_eq!(
+                    g[i].to_bits(),
+                    expected[i].0.to_bits(),
+                    "gradient for link {i}"
+                );
+                assert_eq!(
+                    y[i].to_bits(),
+                    expected[i].1.to_bits(),
+                    "offset for link {i}"
+                );
+            }
+        }
     }
 }

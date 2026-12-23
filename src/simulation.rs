@@ -195,6 +195,20 @@ impl Simulation {
             );
         }
 
+        if self.time == 0
+            && !log::log_enabled!(log::Level::Debug)
+            && self.skip_timesteps
+            && !network.has_quality()
+            && times.duration % times.report_timestep == 0
+            && plan
+                .ordered(network, state, &patterns, &mut results)
+                .is_some()
+        {
+            self.time = times.duration;
+            self.solved = true;
+            return Ok(results);
+        }
+
         // Keep the last state intact until convergence, as in run_hydraulics.
         let mut scratch = solver.scratch();
         let mut next = state.clone();
