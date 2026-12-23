@@ -1,5 +1,6 @@
 //! Per-step mutable solver state (flows, heads, demands, statuses, settings, resistances).
 
+use hashbrown::HashMap;
 use simplelog::debug;
 
 use crate::model::control::ControlCondition;
@@ -191,10 +192,12 @@ impl SolverState {
     }
 }
 
-/// Flatten demand categories once per simulation. Preserve category order
-/// within a junction so the floating-point sum is identical at every step.
+/// Group the first demand of each junction by its effective pattern. These
+/// entries write to distinct nodes, so each multiplier needs only one lookup
+/// per step. Apply later categories in their original order at each junction.
 pub(crate) struct PatternPlan {
-    demands: Vec<(usize, Cfs, Option<usize>)>,
+    first_demands: HashMap<Option<usize>, Vec<(usize, Cfs)>>,
+    additional_demands: Vec<(usize, Cfs, Option<usize>)>,
     reservoirs: Vec<(usize, f64, usize)>,
 }
 
@@ -204,7 +207,8 @@ impl PatternPlan {
             .pattern_map
             .get(network.options.pattern.as_deref().unwrap_or("1"))
             .copied();
-        let mut demands = Vec::with_capacity(network.nodes.len());
+        let mut first_demands = HashMap::<_, Vec<_>>::new();
+        let mut additional_demands = Vec::new();
         let mut reservoirs = Vec::new();
         for (i, node) in network.nodes.iter().enumerate() {
             match &node.node_type {
@@ -214,15 +218,26 @@ impl PatternPlan {
                     }
                 }
                 NodeType::Junction(junction) if !node.disabled => {
-                    for demand in &junction.demands {
-                        demands.push((i, demand.basedemand, demand.pattern_index.or(default)));
+                    if let Some((first, rest)) = junction.demands.split_first() {
+                        first_demands
+                            .entry(first.pattern_index.or(default))
+                            .or_default()
+                            .push((i, first.basedemand));
+                        for demand in rest {
+                            additional_demands.push((
+                                i,
+                                demand.basedemand,
+                                demand.pattern_index.or(default),
+                            ));
+                        }
                     }
                 }
                 _ => {}
             }
         }
         Self {
-            demands,
+            first_demands,
+            additional_demands,
             reservoirs,
         }
     }
@@ -252,8 +267,130 @@ impl PatternPlan {
             heads[i] = elevation * multiplier(index);
         }
         demands.fill(0.0);
-        for &(i, base, pattern) in &self.demands {
+        for (&pattern, nodes) in &self.first_demands {
+            let factor = pattern.map_or(1.0, multiplier);
+            for &(i, base) in nodes {
+                demands[i] += base * factor * options.demand_multiplier;
+            }
+        }
+        for &(i, base, pattern) in &self.additional_demands {
             demands[i] += base * pattern.map_or(1.0, multiplier) * options.demand_multiplier;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::demand::Demand;
+    use crate::model::network::{JunctionData, PatternData, ReservoirData};
+    use crate::model::options::HeadlossFormula;
+    use crate::model::units::FlowUnits;
+
+    fn demand(base: f64, pattern: Option<&str>) -> Demand {
+        Demand {
+            basedemand: base,
+            pattern: pattern.map(Into::into),
+            pattern_index: None,
+            name: None,
+        }
+    }
+
+    #[test]
+    fn grouped_patterns_preserve_defaults_periods_and_category_order() {
+        let mut net = Network::new(FlowUnits::CFS, HeadlossFormula::DarcyWeisbach);
+        for (id, multipliers) in [("1", vec![1., 2.]), ("other", vec![1., 3., 4.])] {
+            net.add_pattern(id, &PatternData { multipliers }).unwrap();
+        }
+        for (id, demands) in [
+            ("default", vec![demand(3., None)]),
+            ("explicit", vec![demand(2., Some("1"))]),
+            (
+                "ordered",
+                vec![
+                    demand(1e20, None),
+                    demand(-1e20, Some("other")),
+                    demand(1., None),
+                ],
+            ),
+            ("empty", vec![]),
+            ("disabled", vec![demand(4., None)]),
+        ] {
+            net.add_junction(
+                id,
+                &JunctionData {
+                    demands,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        net.nodes[4].disabled = true;
+        net.add_reservoir(
+            "R",
+            &ReservoirData {
+                elevation: 10.,
+                head_pattern: Some("other".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        net.options.time_options.pattern_start = 100;
+        net.options.time_options.pattern_timestep = 100;
+        net.options.demand_multiplier = 0.5;
+        net.options.demand_model = DemandModel::PDA;
+        let mut state = SolverState::new_with_initial_values(&net);
+        state.demands.fill(9.);
+        let plan = PatternPlan::new(&net);
+        plan.apply(&mut state, &net, 0);
+        assert_eq!(state.heads[5], 30.);
+        assert_eq!(&state.demands[..2], &[3., 2.]);
+        assert_eq!(&state.demands[3..], &[0.; 3]);
+        assert_eq!(state.demand_flows, state.demands);
+        plan.apply(&mut state, &net, 500);
+        // Both patterns have wrapped. Moving the small category ahead of
+        // the cancellation of the first two would round it away.
+        assert_eq!(state.demands[2], 0.5);
+        assert_eq!(state.heads[5], 10.);
+
+        net.options.pattern = Some("other".into());
+        PatternPlan::new(&net).apply(&mut state, &net, 0);
+        assert_eq!(&state.demands[..2], &[4.5, 2.]);
+    }
+
+    #[test]
+    fn zero_base_still_observes_nonfinite_multiplier_and_missing_default_is_unity() {
+        let mut net = Network::new(FlowUnits::CFS, HeadlossFormula::DarcyWeisbach);
+        net.add_pattern(
+            "unused",
+            &PatternData {
+                multipliers: vec![],
+            },
+        )
+        .unwrap();
+        net.add_pattern(
+            "bad",
+            &PatternData {
+                multipliers: vec![f64::INFINITY],
+            },
+        )
+        .unwrap();
+        for (id, entry) in [
+            ("zero", demand(0., Some("bad"))),
+            ("constant", demand(2., None)),
+        ] {
+            net.add_junction(
+                id,
+                &JunctionData {
+                    demands: vec![entry],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let mut state = SolverState::new_with_initial_values(&net);
+        PatternPlan::new(&net).apply(&mut state, &net, 0);
+        assert!(state.demands[0].is_nan());
+        assert_eq!(state.demands[1], 2.);
     }
 }
