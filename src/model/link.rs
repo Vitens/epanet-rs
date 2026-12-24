@@ -2,7 +2,7 @@
 
 use crate::constants::Q_ZERO;
 use crate::error::InputError;
-use crate::model::options::SimulationOptions;
+use crate::model::options::{HeadlossFormula, SimulationOptions};
 use crate::model::pipe::{Pipe, PipeLoss};
 use crate::model::pump::Pump;
 use crate::model::units::UnitConversion;
@@ -281,10 +281,24 @@ impl UnitConversion for Link {
 }
 
 impl Link {
-    /// Get the initial setting of the link
+    /// Multiplier from an internal link setting to its rule threshold units.
+    pub(crate) fn setting_factor(&self, options: &SimulationOptions) -> f64 {
+        match &self.link_type {
+            LinkType::Valve(v) => v.valve_type.setting_factor(options),
+            _ => 1.0,
+        }
+    }
+
+    /// Initial setting in solver units.
     pub fn initial_setting(&self) -> f64 {
         match &self.link_type {
-            LinkType::Pipe(_) => 0.0,
+            // EPANET exposes roughness as the pipe setting. Darcy–Weisbach
+            // roughness is stored in millifeet here and in feet by EPANET.
+            LinkType::Pipe(p) if p.headloss_formula == HeadlossFormula::DarcyWeisbach => {
+                p.roughness / 1000.0
+            }
+            LinkType::Pipe(p) => p.roughness,
+            LinkType::Pump(_) if self.initial_status.is_closed() => 0.0,
             LinkType::Pump(pump) => pump.speed,
             LinkType::Valve(valve) => valve.setting,
         }

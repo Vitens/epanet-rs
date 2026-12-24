@@ -35,6 +35,7 @@ use crate::error::{InputError, SolverError};
 use crate::model::network::Network;
 use crate::model::node::NodeType;
 use crate::model::options::{DemandModel, HeadlossFormula, SimulationOptions};
+use crate::model::rule::advance_with_rules;
 use crate::model::units::FlowUnits;
 use crate::solver::hydraulicsolver::HydraulicSolver;
 use crate::solver::plan::SolvePlan;
@@ -152,16 +153,21 @@ impl Simulation {
         }
         let timestep = Self::calculate_time_step(network, state, *time, skip_timesteps, has_tanks)
             .min(duration - *time);
-        if has_tanks {
-            state.update_tanks(network, timestep);
-        }
+        let timestep = if network.has_enabled_rules() {
+            advance_with_rules(network, state, *time, timestep, has_tanks)
+        } else {
+            if has_tanks {
+                state.update_tanks(network, timestep);
+            }
+            timestep
+        };
         *time += timestep;
         timestep
     }
 
     /// Runs a complete hydraulic simulation, collecting results at each report step.
     /// Equivalent to EN_solveH.
-    /// Simulations can be run in parallel or sequentially. Parallel mode is only supported for networks without tanks or pressure controls.
+    /// Simulations can be run in parallel or sequentially. Parallel mode is only supported for networks without tanks, pressure controls or enabled rules.
     /// Returns a SolverResult containing the flows and heads at each report step.
     pub fn solve_hydraulics(&mut self, parallel: bool) -> Result<SolverResult, SolverError> {
         if self
@@ -185,13 +191,17 @@ impl Simulation {
         let report_steps = times.duration / times.report_timestep + 1;
         let mut results = SolverResult::new(network.links.len(), network.nodes.len(), report_steps);
 
-        if parallel && plan.tanks.is_empty() && !network.has_pressure_controls() {
+        if parallel
+            && plan.tanks.is_empty()
+            && !network.has_pressure_controls()
+            && !network.has_enabled_rules()
+        {
             Self::solve_parallel(solver, network, state, &plan, &patterns, &mut results)?;
             self.solved = true;
             return Ok(results);
         } else if parallel {
             warn!(
-                "Networks with tanks or pressure controls cannot be solved in parallel, running sequentially"
+                "Networks with tanks, pressure controls or enabled rules cannot be solved in parallel, running sequentially"
             );
         }
 
@@ -303,14 +313,20 @@ impl Simulation {
         let clocktime = (current_time + times.start_clocktime) % (24 * 3600);
 
         // if there are no controls, tanks, or quality, and the skip_timesteps flag is set, return the report timestep
-        if network.controls.is_empty() && !has_tanks && !network.has_quality() && skip_timesteps {
+        if network.controls.is_empty()
+            && !network.has_enabled_rules()
+            && !has_tanks
+            && !network.has_quality()
+            && skip_timesteps
+        {
             return times.report_timestep;
         }
 
         // calculate the time to reach the next report step
         let t_report = times.report_timestep - (current_time % times.report_timestep);
         // calculate the time to reach the next pattern step
-        let t_pattern = times.pattern_timestep - (current_time % times.pattern_timestep);
+        let t_pattern = times.pattern_timestep
+            - ((current_time + times.pattern_start) % times.pattern_timestep);
 
         // calculate the time to reach the next tank level
         let t_tanks = network

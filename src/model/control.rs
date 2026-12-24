@@ -1,12 +1,11 @@
 //! Simple `Control` rules that open/close links based on time, tank level or nodal pressure.
 
-use crate::constants::{H_TOL, L_TOL, PSIperFT};
+use crate::constants::{H_TOL, L_TOL};
 use crate::model::link::{Link, LinkStatus, LinkTrait, LinkType};
 use crate::model::network::Network;
 use crate::model::node::NodeType;
 use crate::model::options::SimulationOptions;
-use crate::model::units::{Ft, UnitConversion, UnitSystem};
-use crate::model::valve::ValveType;
+use crate::model::units::{Ft, UnitConversion};
 use crate::solver::state::SolverState;
 use serde::{Deserialize, Serialize};
 
@@ -49,7 +48,7 @@ impl UnitConversion for ControlCondition {
     fn convert_to_standard(&mut self, options: &SimulationOptions) {
         match self {
             Self::HighPressure { target, .. } | Self::LowPressure { target, .. } => {
-                *target /= options.pressure_units.per_feet();
+                *target /= options.pressure_factor();
             }
             Self::HighLevel { target, .. } | Self::LowLevel { target, .. } => {
                 *target /= options.unit_system.per_feet();
@@ -61,7 +60,7 @@ impl UnitConversion for ControlCondition {
     fn convert_from_standard(&mut self, options: &SimulationOptions) {
         match self {
             Self::HighPressure { target, .. } | Self::LowPressure { target, .. } => {
-                *target *= options.pressure_units.per_feet();
+                *target *= options.pressure_factor();
             }
             Self::HighLevel { target, .. } | Self::LowLevel { target, .. } => {
                 *target *= options.unit_system.per_feet();
@@ -84,43 +83,15 @@ impl UnitConversion for Control {
 impl Control {
     /// Convert a link setting from user units to internal units.
     pub fn convert_setting_to_standard(&mut self, link: &Link, options: &SimulationOptions) {
-        let Some(setting) = self.setting else {
-            return;
-        };
-
-        if let LinkType::Valve(valve) = &link.link_type {
-            self.setting = Some(match valve.valve_type {
-                ValveType::PRV | ValveType::PSV | ValveType::PBV => {
-                    let mut s = setting;
-                    if options.unit_system == UnitSystem::US {
-                        s /= PSIperFT;
-                    }
-                    s / options.unit_system.per_feet()
-                }
-                ValveType::FCV => setting / options.flow_units.per_cfs(),
-                _ => setting,
-            });
+        if let Some(setting) = &mut self.setting {
+            *setting /= link.setting_factor(options);
         }
     }
 
     /// Convert a link setting from internal units back to user units.
     pub fn convert_setting_from_standard(&mut self, link: &Link, options: &SimulationOptions) {
-        let Some(setting) = self.setting else {
-            return;
-        };
-
-        if let LinkType::Valve(valve) = &link.link_type {
-            self.setting = Some(match valve.valve_type {
-                ValveType::PRV | ValveType::PSV | ValveType::PBV => {
-                    let mut s = setting * options.unit_system.per_feet();
-                    if options.unit_system == UnitSystem::US {
-                        s *= PSIperFT;
-                    }
-                    s
-                }
-                ValveType::FCV => setting * options.flow_units.per_cfs(),
-                _ => setting,
-            });
+        if let Some(setting) = &mut self.setting {
+            *setting *= link.setting_factor(options);
         }
     }
 
@@ -170,6 +141,11 @@ impl Control {
         if let Some(status) = self.status {
             let changed = state.statuses[*link_index] != status;
             state.statuses[*link_index] = status;
+            // Keep the speed visible to subsequent rule checks in sync when
+            // a simple control overrides a pump action.
+            if changed && matches!(link.link_type, LinkType::Pump(_)) {
+                state.settings[*link_index] = if status.is_closed() { 0.0 } else { 1.0 };
+            }
             // reset the flow of the link to the initial flow
             state.flows[*link_index] = link.initial_flow();
             return changed;
@@ -177,6 +153,13 @@ impl Control {
         if let Some(setting) = self.setting {
             let changed = state.settings[*link_index] != setting;
             state.settings[*link_index] = setting;
+            if matches!(link.link_type, LinkType::Pump(_)) {
+                state.statuses[*link_index] = if setting == 0.0 {
+                    LinkStatus::Closed
+                } else {
+                    LinkStatus::Open
+                };
+            }
             // reset the flow of the link to the initial flow
             state.flows[*link_index] = link.initial_flow();
             return changed;

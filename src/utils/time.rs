@@ -4,13 +4,13 @@ use crate::error::InputError;
 
 /// Parse a time string with optional time unit suffix.
 /// Supports formats:
-/// - "HH:MM" with optional AM/PM suffix
+/// - "HH:MM" or "HH:MM:SS" with optional AM/PM suffix
 /// - Numeric value with unit (HOUR, MINUTE, MIN, SECOND, SEC, DAY, AM, PM)
 /// - If no unit is provided, defaults to HOURS
 pub fn parse_time_str(time_str: &str, unit_or_suffix: Option<&str>) -> Result<usize, InputError> {
     let seconds: usize;
 
-    // If time contains ":", parse as HH:MM format
+    // If time contains ":", parse as HH:MM or HH:MM:SS
     if time_str.contains(':') {
         let mut time_parts = time_str.split(':');
 
@@ -26,23 +26,37 @@ pub fn parse_time_str(time_str: &str, unit_or_suffix: Option<&str>) -> Result<us
             .parse::<usize>()
             .map_err(|_| InputError::new(format!("Invalid minutes value in time: {}", time_str)))?;
 
+        let secs = time_parts
+            .next()
+            .unwrap_or("0")
+            .parse::<usize>()
+            .map_err(|_| InputError::new("Invalid seconds in time"))?;
+        if minutes >= 60 || secs >= 60 || time_parts.next().is_some() {
+            return Err(InputError::new(format!("Invalid time: {time_str}")));
+        }
         let mut hour24 = hours;
 
         if let Some(suffix) = unit_or_suffix {
             match suffix.to_uppercase().as_str() {
                 "AM" => hour24 = hours % 12,        // 12 AM → 0
                 "PM" => hour24 = (hours % 12) + 12, // 12 PM → 12
-                _ => {}
+                _ => return Err(InputError::new("Expected AM or PM after clock time")),
             }
         }
 
-        seconds = hour24 * 3600 + minutes * 60;
+        seconds = hour24
+            .checked_mul(3600)
+            .and_then(|v| v.checked_add(minutes * 60 + secs))
+            .ok_or_else(|| InputError::new("Time exceeds supported range"))?;
     } else {
         // Parse as numeric value (integer or float) with optional time unit
         let value = time_str
             .parse::<f64>()
             .map_err(|_| InputError::new(format!("Invalid time value: {}", time_str)))?;
 
+        if !value.is_finite() || value < 0.0 {
+            return Err(InputError::new("Time must be finite and non-negative"));
+        }
         let mut unit = unit_or_suffix.unwrap_or("HOURS").to_uppercase();
 
         // Remove trailing "S" for singular form

@@ -16,6 +16,8 @@ pub struct SolverState {
     pub flows: Vec<f64>,
     pub heads: Vec<f64>,
     pub demands: Vec<f64>,
+    /// Positive requested demand before pressure adjustments, emitters and tank flows.
+    pub system_demand: Cfs,
     pub emitter_flows: Vec<f64>,
     pub demand_flows: Vec<f64>,
     pub statuses: Vec<LinkStatus>,
@@ -63,6 +65,7 @@ impl SolverState {
                 .collect::<Vec<f64>>(),
             emitter_flows: initial_emitter_flows,
             demands: vec![0.0; network.nodes.len()],
+            system_demand: 0.0,
             demand_flows: vec![0.0; network.nodes.len()],
             settings: network
                 .links
@@ -93,6 +96,7 @@ impl SolverState {
     /// Patterns overwrite demands and PDA flows. Resistances and versions
     /// stay fixed for the duration of a simulation.
     pub(crate) fn reset_for_patterns(&mut self, initial: &Self) {
+        self.system_demand = initial.system_demand;
         self.flows.copy_from_slice(&initial.flows);
         self.heads.copy_from_slice(&initial.heads);
         self.emitter_flows.copy_from_slice(&initial.emitter_flows);
@@ -180,6 +184,7 @@ impl SolverState {
                 // reset the status of the link to the initial status
                 // TODO: investigate whether this leads to inconsistent results when changing non-status parameters of the link
                 self.statuses[*link_index] = link.initial_status;
+                self.settings[*link_index] = link.initial_setting();
             }
         }
 
@@ -247,8 +252,13 @@ impl PatternPlan {
             state.heads[i] = elevation * multiplier(index);
         }
         state.demands.fill(0.0);
+        state.system_demand = 0.0;
         for &(i, base, pattern) in &self.demands {
-            state.demands[i] += base * pattern.map_or(1.0, multiplier) * options.demand_multiplier;
+            let demand = base * pattern.map_or(1.0, multiplier) * options.demand_multiplier;
+            state.demands[i] += demand;
+            if !network.rules.is_empty() && demand > 0.0 {
+                state.system_demand += demand;
+            }
         }
         if options.demand_model == DemandModel::PDA {
             state.demand_flows.copy_from_slice(&state.demands);

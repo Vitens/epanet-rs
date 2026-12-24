@@ -21,7 +21,9 @@ pub unsafe extern "C" fn EN_settimeparam(
 
     let time_options = &mut simulation.network.options.time_options;
 
-    let value = value as usize;
+    let Ok(value) = usize::try_from(value) else {
+        return ErrorCode::InvalidOptionValue;
+    };
 
     let param = match TimeParameter::from_repr(param) {
         Some(param) => param,
@@ -46,6 +48,12 @@ pub unsafe extern "C" fn EN_settimeparam(
             time_options.hydraulic_timestep = time_options
                 .hydraulic_timestep
                 .min(time_options.report_timestep);
+        }
+        TimeParameter::RuleStep => {
+            if value == 0 {
+                return ErrorCode::InvalidOptionValue;
+            }
+            time_options.rule_timestep = value.min(time_options.hydraulic_timestep);
         }
         TimeParameter::PatternStep => {
             if value == 0 {

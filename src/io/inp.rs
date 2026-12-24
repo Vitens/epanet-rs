@@ -8,8 +8,11 @@ use crate::model::link::{LinkStatus, LinkType};
 use crate::model::network::Network;
 use crate::model::node::NodeType;
 use crate::model::options::HeadlossFormula;
+use crate::model::rule::{
+    ConditionValue, Rule, RuleConditionOperator, RuleConditionTarget, SystemAttribute,
+};
 use crate::model::valve::ValveType;
-use crate::utils::time::seconds_to_hhmm;
+use crate::utils::time::seconds_to_hhmmss;
 
 fn write_line(buffer: &mut String, line: &str) {
     buffer.push_str(line);
@@ -29,6 +32,64 @@ fn write_section(buffer: &mut String, section: &str, columns: &[(&str, usize)]) 
     }
     write_line(buffer, &header);
     write_line(buffer, &separator);
+}
+
+fn write_rule(buffer: &mut String, rule: &Rule) {
+    write_line(buffer, &format!("\nRULE {}", rule.id));
+    for (i, c) in rule.conditions.iter().enumerate() {
+        let clause = match (i, &c.operator) {
+            (0, _) => "IF",
+            (_, RuleConditionOperator::And) => "AND",
+            (_, RuleConditionOperator::Or) => "OR",
+        };
+        let subject = match &c.target {
+            RuleConditionTarget::System { attribute } => format!("SYSTEM {attribute}"),
+            RuleConditionTarget::Node { id, attribute } => format!("NODE {id} {attribute}"),
+            RuleConditionTarget::Tank { id, attribute } => format!("TANK {id} {attribute}"),
+            RuleConditionTarget::Link { id, attribute } => format!("LINK {id} {attribute}"),
+        };
+        let value = match c.value {
+            ConditionValue::Time(t) => seconds_to_hhmmss(t),
+            ConditionValue::Status(s) => s.to_string().to_ascii_uppercase(),
+            ConditionValue::Number(v)
+                if matches!(
+                    c.target,
+                    RuleConditionTarget::System {
+                        attribute: SystemAttribute::Time | SystemAttribute::ClockTime
+                    }
+                ) =>
+            {
+                seconds_to_hhmmss(v as usize)
+            }
+            ConditionValue::Number(v) => v.to_string(),
+        };
+        write_line(
+            buffer,
+            &format!("{clause} {subject} {} {value}", c.comparison),
+        );
+    }
+    for (branch, keyword) in [(false, "THEN"), (true, "ELSE")] {
+        for (i, a) in rule
+            .actions
+            .iter()
+            .filter(|a| a.default_active == branch)
+            .enumerate()
+        {
+            let clause = if i == 0 { keyword } else { "AND" };
+            let action = if let Some(status) = a.status {
+                format!("STATUS IS {status}").to_ascii_uppercase()
+            } else {
+                format!("SETTING IS {}", a.setting.unwrap_or_default())
+            };
+            write_line(buffer, &format!("{clause} LINK {} {action}", a.link_id));
+        }
+    }
+    if let Some(p) = rule.priority {
+        write_line(buffer, &format!("PRIORITY {p}"));
+    }
+    if rule.disabled {
+        write_line(buffer, "DISABLED");
+    }
 }
 
 pub fn write_inp(network: &Network, mut writer: BufWriter<File>) -> Result<(), String> {
@@ -119,8 +180,8 @@ pub fn write_inp(network: &Network, mut writer: BufWriter<File>) -> Result<(), S
                     tank.max_level,
                     tank.diameter,
                     tank.min_volume,
-                    tank.volume_curve_id.as_deref().unwrap_or(""),
-                    tank.overflow
+                    tank.volume_curve_id.as_deref().unwrap_or("*"),
+                    if tank.overflow { "YES" } else { "NO" }
                 ),
             );
         }
@@ -247,6 +308,17 @@ pub fn write_inp(network: &Network, mut writer: BufWriter<File>) -> Result<(), S
         }
     }
 
+    write_line(&mut buffer, "\n[STATUS]");
+    for link in &network.links {
+        match (&link.link_type, link.initial_status) {
+            (LinkType::Pump(_), LinkStatus::Closed) | (_, LinkStatus::FixedClosed) => {
+                write_line(&mut buffer, &format!("{} CLOSED", link.id))
+            }
+            (_, LinkStatus::FixedOpen) => write_line(&mut buffer, &format!("{} OPEN", link.id)),
+            _ => {}
+        }
+    }
+
     // write demands
     write_section(
         &mut buffer,
@@ -329,25 +401,44 @@ pub fn write_inp(network: &Network, mut writer: BufWriter<File>) -> Result<(), S
 
         match &control.condition {
             ControlCondition::Time { seconds } => {
-                control_str.push_str(&format!(" AT TIME {}", seconds));
+                control_str.push_str(&format!(" AT TIME {}", seconds_to_hhmmss(*seconds)));
             }
             ControlCondition::ClockTime { seconds } => {
-                control_str.push_str(&format!(" AT CLOCKTIME {}", seconds));
+                control_str.push_str(&format!(" AT CLOCKTIME {}", seconds_to_hhmmss(*seconds)));
             }
             ControlCondition::HighPressure { node_index, target } => {
-                control_str.push_str(&format!(" IF NODE {} ABOVE {}", node_index, target));
+                control_str.push_str(&format!(
+                    " IF NODE {} ABOVE {}",
+                    network.nodes[*node_index].id, target
+                ));
             }
             ControlCondition::LowPressure { node_index, target } => {
-                control_str.push_str(&format!(" IF NODE {} BELOW {}", node_index, target));
+                control_str.push_str(&format!(
+                    " IF NODE {} BELOW {}",
+                    network.nodes[*node_index].id, target
+                ));
             }
             ControlCondition::HighLevel { tank_index, target } => {
-                control_str.push_str(&format!(" IF NODE {} ABOVE {}", tank_index, target));
+                control_str.push_str(&format!(
+                    " IF NODE {} ABOVE {}",
+                    network.nodes[*tank_index].id, target
+                ));
             }
             ControlCondition::LowLevel { tank_index, target } => {
-                control_str.push_str(&format!(" IF NODE {} BELOW {}", tank_index, target));
+                control_str.push_str(&format!(
+                    " IF NODE {} BELOW {}",
+                    network.nodes[*tank_index].id, target
+                ));
             }
         }
         write_line(&mut buffer, &control_str);
+    }
+
+    if !network.rules.is_empty() {
+        write_line(&mut buffer, "\n[RULES]");
+        for rule in &network.rules {
+            write_rule(&mut buffer, rule);
+        }
     }
 
     // write times
@@ -357,34 +448,47 @@ pub fn write_inp(network: &Network, mut writer: BufWriter<File>) -> Result<(), S
 
     write_line(
         &mut buffer,
-        &format!("DURATION {}", seconds_to_hhmm(opts.duration)),
+        &format!("DURATION {}", seconds_to_hhmmss(opts.duration)),
     );
     write_line(
         &mut buffer,
         &format!(
             "HYDRAULIC TIMESTEP {}",
-            seconds_to_hhmm(opts.hydraulic_timestep)
+            seconds_to_hhmmss(opts.hydraulic_timestep)
         ),
     );
     write_line(
         &mut buffer,
         &format!(
             "PATTERN TIMESTEP {}",
-            seconds_to_hhmm(opts.pattern_timestep)
+            seconds_to_hhmmss(opts.pattern_timestep)
         ),
     );
     write_line(
         &mut buffer,
-        &format!("REPORT TIMESTEP {}", seconds_to_hhmm(opts.report_timestep)),
+        &format!(
+            "REPORT TIMESTEP {}",
+            seconds_to_hhmmss(opts.report_timestep)
+        ),
     );
     write_line(
         &mut buffer,
-        &format!("PATTERN START {}", seconds_to_hhmm(opts.pattern_start)),
+        &format!("PATTERN START {}", seconds_to_hhmmss(opts.pattern_start)),
     );
     write_line(
         &mut buffer,
-        &format!("START CLOCKTIME {}", seconds_to_hhmm(opts.start_clocktime)),
+        &format!(
+            "START CLOCKTIME {}",
+            seconds_to_hhmmss(opts.start_clocktime)
+        ),
     );
+
+    if opts.rule_timestep != 0 {
+        write_line(
+            &mut buffer,
+            &format!("RULE TIMESTEP {}", seconds_to_hhmmss(opts.rule_timestep)),
+        );
+    }
 
     // write options
     write_line(&mut buffer, "\n[OPTIONS]");
@@ -394,6 +498,10 @@ pub fn write_inp(network: &Network, mut writer: BufWriter<File>) -> Result<(), S
         &format!("Units {}", network.options.flow_units),
     );
 
+    write_line(
+        &mut buffer,
+        &format!("Pressure {:?}", network.options.pressure_units),
+    );
     let hl_model = match network.options.headloss_formula {
         HeadlossFormula::HazenWilliams => "H-W",
         HeadlossFormula::DarcyWeisbach => "D-W",

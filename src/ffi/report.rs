@@ -38,7 +38,7 @@ pub unsafe extern "C" fn EN_getcount(
         CountType::PatCount => net.patterns.len(),
         CountType::CurveCount => net.curves.len(),
         CountType::ControlCount => net.controls.len(),
-        CountType::RuleCount => 0, // TODO: implement rule counting
+        CountType::RuleCount => net.rules.len(),
     };
 
     unsafe { *out_count = count as c_int };

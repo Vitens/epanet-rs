@@ -122,7 +122,7 @@ impl Network {
         let mut line_buffer = String::with_capacity(512);
 
         // buffer for reading RULES (multiple lines)
-        let mut rule_buffer: Vec<String> = Vec::new();
+        let mut rule_buffer = Vec::new();
 
         // iterate over the lines in the file
         while reader.read_line(&mut line_buffer)? > 0 {
@@ -130,14 +130,18 @@ impl Network {
             let line = line_buffer.trim();
 
             if line.starts_with(";") || line.is_empty() {
-                // skip comment and empty lines if rule_buffer is empty, otherwise, evaluate rule
-                if !rule_buffer.is_empty() {
-                    self.add_rule(self.read_rule(&mut rule_buffer)?)?;
-                }
+                line_buffer.clear();
+                continue;
             }
-            // if the line starts with [, it is a new section
-            else if line.starts_with("[") {
-                state = match line {
+            if line.starts_with("[") {
+                state = match line
+                    .split(';')
+                    .next()
+                    .unwrap()
+                    .trim()
+                    .to_ascii_uppercase()
+                    .as_str()
+                {
                     "[TITLE]" => ReadState::Title,
                     "[JUNCTIONS]" => ReadState::Junctions,
                     "[RESERVOIRS]" => ReadState::Reservoirs,
@@ -182,13 +186,7 @@ impl Network {
                     ReadState::Times => self.read_times(line),
                     ReadState::Status => self.read_status(line),
                     ReadState::Rules => {
-                        // if LINE starts with RULE, and rule_buffer is not empty
-                        // parse the buffer into a new rule
-                        if line.starts_with("RULE") && !rule_buffer.is_empty() {
-                            self.add_rule(self.read_rule(&mut rule_buffer)?)?;
-                        } else {
-                            rule_buffer.push(line.to_string());
-                        }
+                        rule_buffer.push((line_number, line.to_owned()));
                         Ok(())
                     }
                     ReadState::Controls => self.read_control(line),
@@ -202,6 +200,7 @@ impl Network {
             // clear the line buffer
             line_buffer.clear();
         }
+        self.read_rules(&rule_buffer)?;
         self.resolve_pattern_indices();
         self.convert_to_standard(&self.options.clone());
         self.update_links()?;
@@ -959,6 +958,7 @@ impl Network {
         match time_option.as_str() {
             "DURATION" => self.options.time_options.duration = seconds,
             "HYDRAULIC TIMESTEP" => self.options.time_options.hydraulic_timestep = seconds,
+            "RULE TIMESTEP" => self.options.time_options.rule_timestep = seconds,
             "PATTERN TIMESTEP" => self.options.time_options.pattern_timestep = seconds,
             "REPORT TIMESTEP" => self.options.time_options.report_timestep = seconds,
             "PATTERN START" => self.options.time_options.pattern_start = seconds,
@@ -968,162 +968,154 @@ impl Network {
         Ok(())
     }
 
-    /// Attempts to read a rule from a linebuffer
-    fn read_rule(&self, lines: &mut Vec<String>) -> Result<Rule, InputError> {
-        let mut rule_id: Option<String> = None;
-        let mut rule_priority: Option<usize> = None;
-        let mut conditions: Vec<RuleCondition> = Vec::new();
-        let mut actions: Vec<RuleAction> = Vec::new();
+    /// Resolve references after reading all sections. Blanks and comments are
+    /// allowed anywhere in a rule, including between its action clauses.
+    fn read_rules(&mut self, lines: &[(usize, String)]) -> Result<(), InputError> {
+        for block in lines.chunk_by(|_, (_, next)| {
+            !next
+                .split_whitespace()
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("RULE"))
+        }) {
+            let (number, header) = &block[0];
+            let mut fields = parse_line(header);
+            if !fields
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("RULE"))
+            {
+                return Err(InputError::new("Expected RULE")
+                    .with_line(*number)
+                    .with_context(header));
+            }
+            let id = fields
+                .next()
+                .ok_or_else(|| InputError::new("Missing RULE id").with_line(*number))?;
+            if fields.next().is_some() {
+                return Err(InputError::new("Expected a single RULE id").with_line(*number));
+            }
+            let mut rule = Rule {
+                id: id.into(),
+                conditions: Vec::new(),
+                actions: Vec::new(),
+                priority: None,
+                disabled: false,
+            };
+            for (n, line) in &block[1..] {
+                self.read_rule_clause(&mut rule, line)
+                    .map_err(|e| e.with_line(*n).with_context(line))?;
+            }
+            if rule.actions.is_empty() {
+                return Err(InputError::new("Rule requires IF and THEN clauses")
+                    .with_line(*number)
+                    .with_context(header));
+            }
+            self.add_rule(rule)
+                .map_err(|e| e.with_line(*number).with_context(header))?;
+        }
+        Ok(())
+    }
 
-        let mut reading_conditions = true;
-        let mut else_action = false;
-
-        for line in lines.drain(..) {
-            let mut parts = line.split_whitespace();
-            let operation = parts.next().ok_or_missing("")?;
-
-            match operation {
-                // Read RULE ID
-                "RULE" => {
-                    let id = parts.next().ok_or_missing("Missing RULE id")?;
-                    rule_id = Some(id.to_string());
+    fn read_rule_clause(&self, rule: &mut Rule, line: &str) -> Result<(), InputError> {
+        let mut parts = parse_line(line);
+        let keyword = parts
+            .next()
+            .ok_or_missing("rule clause")?
+            .to_ascii_uppercase();
+        let has_if = !rule.conditions.is_empty();
+        let has_then = !rule.actions.is_empty();
+        let in_else = rule.actions.last().is_some_and(|a| a.default_active);
+        if rule.disabled || (rule.priority.is_some() && keyword != "DISABLED") {
+            return Err(InputError::new("Unexpected clause after end of rule"));
+        }
+        match keyword.as_str() {
+            "IF" if !has_if => rule.conditions.push(self.read_rule_condition(line)?),
+            "OR" | "AND" if has_if && !has_then => {
+                rule.conditions.push(self.read_rule_condition(line)?)
+            }
+            "THEN" if has_if && !has_then => rule.actions.push(self.read_rule_action(line, false)?),
+            "ELSE" if has_then && !in_else => rule.actions.push(self.read_rule_action(line, true)?),
+            "AND" if has_then => rule.actions.push(self.read_rule_action(line, in_else)?),
+            "PRIORITY" if has_then => {
+                let priority = parts
+                    .next()
+                    .ok_or_missing("priority")?
+                    .parse_field::<f64>("priority")?;
+                if !priority.is_finite() || parts.next().is_some() {
+                    return Err(InputError::new("Invalid rule priority"));
                 }
-                "IF" => {
-                    conditions.push(self.read_rule_condition(&line)?);
-                }
-                // Read a rule condition
-                "OR" => {
-                    conditions.push(self.read_rule_condition(&line)?);
-                }
-                // Read a rule action
-                "THEN" => {
-                    reading_conditions = false;
-                    actions.push(self.read_rule_action(&line, false)?);
-                }
-                // Read a rule condition or action, based on reading_conditions flag
-                "AND" => {
-                    if reading_conditions {
-                        conditions.push(self.read_rule_condition(&line)?);
-                    } else {
-                        actions.push(self.read_rule_action(&line, else_action)?)
-                    }
-                }
-                // Read an action, set else_action flag
-                "ELSE" => {
-                    // reading
-                    else_action = true;
-                    actions.push(self.read_rule_action(&line, else_action)?)
-                }
-                "PRIORITY" => {
-                    rule_priority = Some(
-                        parts
-                            .next()
-                            .ok_or_missing("Missing Priority value")?
-                            .parse_field::<usize>("invalid priority")?,
-                    );
-                }
-                _ => return Err(InputError::new(format!("Invalid RULE line: {}", line))),
+                rule.priority = Some(priority);
+            }
+            "DISABLED" if has_then && parts.next().is_none() => rule.disabled = true,
+            _ => {
+                return Err(InputError::new(format!(
+                    "Invalid or misplaced rule clause: {keyword}"
+                )));
             }
         }
+        Ok(())
+    }
 
-        // validate rule
-        if conditions.is_empty() {
-            return Err(InputError::new("Rule has no conditions"));
+    fn rule_link(&self, kind: &str, id: &str) -> Result<&Link, InputError> {
+        let index = self
+            .link_map
+            .get(id)
+            .ok_or_else(|| InputError::new(format!("Unknown rule link '{id}'")))?;
+        let link = &self.links[*index];
+        match (kind, &link.link_type) {
+            ("LINK", _)
+            | ("PIPE", LinkType::Pipe(_))
+            | ("PUMP", LinkType::Pump(_))
+            | ("VALVE", LinkType::Valve(_)) => Ok(link),
+            _ => Err(InputError::new(format!(
+                "Rule target '{id}' is not a {kind}"
+            ))),
         }
-        if actions.is_empty() {
-            return Err(InputError::new("Rule has no conditions"));
-        }
-
-        let rule = Rule {
-            id: rule_id.ok_or_missing("Rule ID missing")?.into(),
-            conditions,
-            actions,
-            priority: rule_priority,
-        };
-
-        Ok(rule)
     }
 
     fn read_rule_action(&self, line: &str, else_action: bool) -> Result<RuleAction, InputError> {
-        // A rule action clause consists of
-        // THEN/AND/ELSE <OBJECT> <ID> STATUS/SETTING IS <value>
-
-        let mut parts = line.split_whitespace();
-        // skip first word
-        parts.next();
-        // get object type
-        let link_type = parts
-            .next()
-            .ok_or_missing("missing link type for rule action")?;
-
-        let link_id = parts
-            .next()
-            .ok_or_missing("missing link id for rule action")?;
-        let link_index = *self.link_map.get(link_id).ok_or_else(|| {
-            InputError::new(format!("Link '{}' not found for rule action", link_id))
-        })?;
-
-        let link = &self.links[link_index];
-
-        // check for valid link type
-        let is_valid = match link_type {
-            "LINK" => true,
-            "PIPE" => matches!(link.link_type, LinkType::Pipe(_)),
-            "VALVE" => matches!(link.link_type, LinkType::Valve(_)),
-            "PUMP" => matches!(link.link_type, LinkType::Pump(_)),
-            _ => {
-                return Err(InputError::new(format!(
-                    "Invalid link type '{}' for rule action",
-                    link_type
-                )));
-            }
+        let fields: Vec<_> = parse_line(line).collect();
+        let [_, kind, id, attribute, relation, value] = fields.as_slice() else {
+            return Err(InputError::new("Expected a link, attribute, IS and value"));
         };
-        if !is_valid {
-            return Err(InputError::new(format!(
-                "Rule action target id '{}' is not a {}",
-                link_id, link_type
-            )));
+        let link = self.rule_link(&kind.to_ascii_uppercase(), id)?;
+        if matches!(&link.link_type, LinkType::Pipe(p) if p.check_valve) {
+            return Err(InputError::new("Cannot control a check valve"));
         }
-
-        let status_or_setting = parts.next().ok_or_missing("Invalid action clause")?;
-        let is = parts.next().ok_or_missing("Invalid action clause")?;
-
-        if is != "IS" {
-            return Err(InputError::new("Invalid action clause, missing IS"));
+        if !relation.eq_ignore_ascii_case("IS") && *relation != "=" {
+            return Err(InputError::new("Expected IS or = in rule action"));
         }
-
-        let value = parts
-            .next()
-            .ok_or_missing("Action clause missing value or setting")?;
-
-        // get status or setting value
-        let (setting, status) = match status_or_setting {
+        let (setting, status) = match attribute.to_ascii_uppercase().as_str() {
             "STATUS" => {
-                let link_status = match value {
-                    "OPEN" => LinkStatus::Open,
-                    "CLOSED" => LinkStatus::Closed,
-                    _ => {
-                        return Err(InputError::new(format!(
-                            "Invalid action status value {}, only OPEN/CLOSE supported",
-                            value
-                        )));
-                    }
-                };
-                (None, Some(link_status))
+                let status = LinkStatus::from_str(value, false)?;
+                if status == LinkStatus::Active && !matches!(link.link_type, LinkType::Valve(_)) {
+                    return Err(InputError::new("ACTIVE requires a valve"));
+                }
+                (None, Some(status))
             }
             "SETTING" => {
-                let setting = value.parse_field::<f64>("Rule value")?;
-                (Some(setting), None)
+                let x = value.parse_field::<f64>("rule setting")?;
+                if !x.is_finite() || x < 0.0 {
+                    return Err(InputError::new("Invalid rule setting"));
+                }
+                match &link.link_type {
+                    LinkType::Pipe(_) => (
+                        None,
+                        Some(if x == 0.0 {
+                            LinkStatus::Closed
+                        } else {
+                            LinkStatus::Open
+                        }),
+                    ),
+                    LinkType::Valve(v) if v.valve_type == ValveType::GPV => {
+                        return Err(InputError::new("Cannot change a GPV setting"));
+                    }
+                    _ => (Some(x), None),
+                }
             }
-            _ => {
-                return Err(InputError::new(
-                    "Invalid action, STATUS/SETTING expected".to_string(),
-                ));
-            }
+            _ => return Err(InputError::new("Expected STATUS or SETTING")),
         };
-
         Ok(RuleAction {
-            link_id: link_id.into(),
+            link_id: (*id).into(),
             setting,
             status,
             default_active: else_action,
@@ -1131,127 +1123,121 @@ impl Network {
     }
 
     fn read_rule_condition(&self, line: &str) -> Result<RuleCondition, InputError> {
-        // read a rule condition clause with format
-        // <object> <id?>  <attribute>  <relation>  <value>
-        let mut parts = line.split_whitespace();
-
-        let first = parts.next().ok_or_missing("Invalid rule condition")?;
-
-        let operator = match first {
-            "IF" => RuleConditionOperator::And,
-            "AND" => RuleConditionOperator::And,
+        let mut parts = parse_line(line);
+        let operator = match parts
+            .next()
+            .ok_or_missing("operator")?
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            "IF" | "AND" => RuleConditionOperator::And,
             "OR" => RuleConditionOperator::Or,
             _ => return Err(InputError::new("Invalid rule operator")),
         };
-
-        // get rule condition target
-        let target = parts.next().ok_or_missing("Invalid rule condition")?;
-
-        let target = match target {
+        let kind = parts
+            .next()
+            .ok_or_missing("rule object")?
+            .to_ascii_uppercase();
+        let target = match kind.as_str() {
             "SYSTEM" => {
-                let attribute = parts.next().ok_or_missing("Invalid rule condition")?;
-                let attribute = match attribute {
-                    "DEMAND" => SystemAttribute::Demand,
-                    "TIME" => SystemAttribute::Time,
-                    "CLOCKTIME" => SystemAttribute::ClockTime,
-                    _ => return Err(InputError::new("Invalid rule condition")),
-                };
+                let attribute = parts
+                    .next()
+                    .ok_or_missing("system attribute")?
+                    .parse()
+                    .map_err(|_| InputError::new("Invalid system attribute"))?;
                 RuleConditionTarget::System { attribute }
             }
-            "NODE" => {
-                let node_id = parts.next().ok_or_missing("Invalid rule condition")?;
-                let attribute = parts.next().ok_or_missing("Invalid rule condition")?;
-                let attribute = match attribute {
-                    "DEMAND" => NodeAttribute::Demand,
-                    "HEAD" => NodeAttribute::Head,
-                    "PRESSURE" => NodeAttribute::Pressure,
-                    _ => return Err(InputError::new("Invalid rule condition")),
-                };
-                RuleConditionTarget::Node {
-                    id: node_id.into(),
-                    attribute,
+            "NODE" | "JUNCTION" | "JUNC" | "RESERVOIR" | "RESERV" | "TANK" => {
+                let id = parts.next().ok_or_missing("node id")?;
+                let index = self
+                    .node_map
+                    .get(id)
+                    .ok_or_else(|| InputError::new(format!("Unknown rule node '{id}'")))?;
+                let node = &self.nodes[*index].node_type;
+                match (kind.as_str(), node) {
+                    ("NODE", _)
+                    | ("JUNCTION" | "JUNC", NodeType::Junction(_))
+                    | ("RESERVOIR" | "RESERV", NodeType::Reservoir(_))
+                    | ("TANK", NodeType::Tank(_)) => {}
+                    _ => {
+                        return Err(InputError::new(format!(
+                            "Rule target '{id}' is not a {kind}"
+                        )));
+                    }
                 }
-            }
-            "TANK" => {
-                let tank_id = parts.next().ok_or_missing("Invalid rule condition")?;
-                let attribute = parts.next().ok_or_missing("Invalid rule condition")?;
-                let attribute = match attribute {
-                    "LEVEL" => TankAttribute::Level,
-                    "FILLTIME" => TankAttribute::FillTime,
-                    "DRAINTIME" => TankAttribute::DrainTime,
-                    _ => return Err(InputError::new("Invalid rule condition")),
-                };
-                RuleConditionTarget::Tank {
-                    id: tank_id.into(),
-                    attribute,
+                let attr = parts.next().ok_or_missing("node attribute")?;
+                if let Ok(attribute) = attr.parse::<TankAttribute>() {
+                    if !matches!(node, NodeType::Tank(_)) {
+                        return Err(InputError::new("Tank attribute requires a tank"));
+                    }
+                    RuleConditionTarget::Tank {
+                        id: id.into(),
+                        attribute,
+                    }
+                } else {
+                    let attribute = attr
+                        .parse()
+                        .map_err(|_| InputError::new("Invalid node attribute"))?;
+                    RuleConditionTarget::Node {
+                        id: id.into(),
+                        attribute,
+                    }
                 }
             }
             "LINK" | "PIPE" | "VALVE" | "PUMP" => {
-                let link_id = parts.next().ok_or_missing("Invalid rule condition")?;
-                let attribute = parts.next().ok_or_missing("Invalid rule condition")?;
-                let attribute = match attribute {
-                    "FLOW" => LinkAttribute::Flow,
-                    "STATUS" => LinkAttribute::Status,
-                    "SETTING" => LinkAttribute::Setting,
-                    _ => return Err(InputError::new("Invalid rule condition")),
-                };
+                let id = parts.next().ok_or_missing("link id")?;
+                self.rule_link(&kind, id)?;
+                let attribute = parts
+                    .next()
+                    .ok_or_missing("link attribute")?
+                    .parse()
+                    .map_err(|_| InputError::new("Invalid link attribute"))?;
                 RuleConditionTarget::Link {
-                    id: link_id.into(),
+                    id: id.into(),
                     attribute,
                 }
             }
             _ => return Err(InputError::new("Invalid rule condition target")),
         };
-
-        let comparison = parts.next().ok_or_missing("Invalid rule condition")?;
-
-        let comparison_operator = match ComparisonOperator::from_str(comparison) {
-            Ok(comparison_operator) => comparison_operator,
-            Err(_) => {
-                return Err(InputError::new(format!(
-                    "Invalid rule condition comparison {}",
-                    comparison
-                )));
-            }
-        };
-
-        let value = parts.next().ok_or_missing("Invalid rule condition")?;
-
-        // convert value to ConditionValue
-        let condition_value = match value {
-            "OPEN" => ConditionValue::Status(LinkStatus::Open),
-            "CLOSED" => ConditionValue::Status(LinkStatus::Closed),
-            "ACTIVE" => ConditionValue::Status(LinkStatus::Active),
-            _ => {
-                // if the condition target is a system time attribute
-                if matches!(
-                    target,
-                    RuleConditionTarget::System {
-                        attribute: SystemAttribute::Time
-                    } | RuleConditionTarget::System {
-                        attribute: SystemAttribute::ClockTime
-                    }
-                ) {
-                    let seconds = parse_time_str(value, parts.next())?;
-                    ConditionValue::Number(seconds as f64)
-                } else {
-                    if let Ok(value) = value.parse::<f64>() {
-                        ConditionValue::Number(value)
-                    } else {
-                        return Err(InputError::new(format!(
-                            "Invalid rule condition value {}",
-                            value
-                        )));
-                    }
+        let relation = parts.next().ok_or_missing("comparison")?;
+        let mut comparison: ComparisonOperator = relation
+            .to_ascii_uppercase()
+            .parse()
+            .map_err(|_| InputError::new("Invalid rule comparison"))?;
+        let mut token = parts.next().ok_or_missing("condition value")?;
+        if relation.eq_ignore_ascii_case("IS") && token.eq_ignore_ascii_case("NOT") {
+            comparison = ComparisonOperator::Ne;
+            token = parts.next().ok_or_missing("condition value")?;
+        }
+        let value = match target {
+            RuleConditionTarget::System {
+                attribute: SystemAttribute::Time | SystemAttribute::ClockTime,
+            } => ConditionValue::Time(parse_time_str(token, parts.next())?),
+            RuleConditionTarget::Link {
+                attribute: LinkAttribute::Status,
+                ..
+            } => {
+                if !matches!(comparison, ComparisonOperator::Eq | ComparisonOperator::Ne) {
+                    return Err(InputError::new("Status requires equality or inequality"));
                 }
+                ConditionValue::Status(LinkStatus::from_str(token, false)?)
+            }
+            _ => {
+                let x = token.parse_field::<f64>("rule threshold")?;
+                if !x.is_finite() {
+                    return Err(InputError::new("Invalid rule threshold"));
+                }
+                ConditionValue::Number(x)
             }
         };
-
+        if parts.next().is_some() {
+            return Err(InputError::new("Unexpected text after rule condition"));
+        }
         Ok(RuleCondition {
             operator,
             target,
-            comparison: comparison_operator,
-            value: condition_value,
+            comparison,
+            value,
         })
     }
 
@@ -2154,6 +2140,9 @@ mod tests {
     fn test_read_rules_with_clocktime_and_tank_level() {
         let mut network = test_network(true);
         network
+            .add_node(network.read_tank("1 0 10 0 20 10 0").unwrap())
+            .unwrap();
+        network
             .add_link(Link {
                 id: "335".into(),
                 link_type: LinkType::Pump(Pump {
@@ -2190,20 +2179,20 @@ mod tests {
             })
             .unwrap();
 
-        let mut rule_1 = vec![
+        let rule_1 = vec![
             "RULE 1".to_string(),
             "IF   TANK   1 LEVEL ABOVE 19.1".to_string(),
             "THEN PUMP 335 STATUS IS CLOSED".to_string(),
             "AND  PIPE 330 STATUS IS OPEN".to_string(),
         ];
-        let mut rule_2 = vec![
+        let rule_2 = vec![
             "RULE 2".to_string(),
             "IF   SYSTEM CLOCKTIME >= 8 AM".to_string(),
             "AND  SYSTEM CLOCKTIME < 6 PM".to_string(),
             "AND  TANK 1 LEVEL BELOW 12".to_string(),
             "THEN PUMP 335 STATUS IS OPEN".to_string(),
         ];
-        let mut rule_3 = vec![
+        let rule_3 = vec![
             "RULE 3".to_string(),
             "IF   SYSTEM CLOCKTIME >= 6 PM".to_string(),
             "OR   SYSTEM CLOCKTIME < 8 AM".to_string(),
@@ -2211,9 +2200,16 @@ mod tests {
             "THEN PUMP 335 STATUS IS OPEN".to_string(),
         ];
 
-        let rule_1 = network.read_rule(&mut rule_1).unwrap();
-        let rule_2 = network.read_rule(&mut rule_2).unwrap();
-        let rule_3 = network.read_rule(&mut rule_3).unwrap();
+        let lines: Vec<_> = rule_1
+            .into_iter()
+            .chain(rule_2)
+            .chain(rule_3)
+            .enumerate()
+            .collect();
+        network.read_rules(&lines).unwrap();
+        let [rule_1, rule_2, rule_3] = network.rules.as_slice() else {
+            panic!("Expected three rules")
+        };
 
         assert_eq!(&*rule_1.id, "1");
         assert_eq!(rule_1.conditions.len(), 1);
@@ -2247,7 +2243,7 @@ mod tests {
         ));
         assert!(matches!(
             rule_2.conditions[0].value,
-            ConditionValue::Number(28800.0)
+            ConditionValue::Time(28800)
         ));
         assert!(matches!(
             &rule_2.conditions[1].comparison,
@@ -2255,7 +2251,7 @@ mod tests {
         ));
         assert!(matches!(
             rule_2.conditions[1].value,
-            ConditionValue::Number(64800.0)
+            ConditionValue::Time(64800)
         ));
         assert!(matches!(
             &rule_2.conditions[2].comparison,
@@ -2285,11 +2281,11 @@ mod tests {
         ));
         assert!(matches!(
             rule_3.conditions[0].value,
-            ConditionValue::Number(64800.0)
+            ConditionValue::Time(64800)
         ));
         assert!(matches!(
             rule_3.conditions[1].value,
-            ConditionValue::Number(28800.0)
+            ConditionValue::Time(28800)
         ));
         assert!(matches!(
             rule_3.conditions[2].value,
@@ -2326,7 +2322,7 @@ mod tests {
             }
         );
         assert_eq!(condition.comparison, ComparisonOperator::Ge);
-        assert_eq!(condition.value, ConditionValue::Number(28800.0));
+        assert_eq!(condition.value, ConditionValue::Time(28800));
     }
 
     #[test]
@@ -2369,7 +2365,7 @@ mod tests {
     fn test_read_rule_condition_link_setting() {
         let network = test_network(true);
         let condition = network
-            .read_rule_condition("IF PUMP L1 SETTING IS 1.5")
+            .read_rule_condition("IF LINK L1 SETTING IS 1.5")
             .unwrap();
         assert_eq!(condition.operator, RuleConditionOperator::And);
         assert_eq!(

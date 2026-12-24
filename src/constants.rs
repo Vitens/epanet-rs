@@ -62,8 +62,8 @@ pub const KWperHP: f64 = 0.7457;
 
 // Conversion factors for pressure units
 /// Bar per feet
-pub const BARperFT: f64 = 0.02953;
+pub const BARperFT: f64 = 0.068948 * PSIperFT;
 /// Kilopascals per feet
-pub const KPAperFT: f64 = 2.988;
+pub const KPAperFT: f64 = 6.895 * PSIperFT;
 /// Pounds per square inch per feet
 pub const PSIperFT: f64 = 0.4333;

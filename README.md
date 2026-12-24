@@ -58,7 +58,7 @@ use epanet_rs::model::network::Network;
 use epanet_rs::simulation::Simulation;
 
 let mut simulation = Simulation::from_file("test.inp").unwrap();
-let results = match simulation.solve_hydraulics() {
+let results = match simulation.solve_hydraulics(false) {
   Ok(results) => results,
   Err(e) => {
     error!("Solver failed: {}", e);
@@ -66,6 +66,19 @@ let results = match simulation.solve_hydraulics() {
   }
 };
 ```
+
+### Rule-based controls
+
+Load an INP file containing a `[RULES]` section and run `solve_hydraulics(false)`.
+EPANET-RS evaluates the rules between hydraulic solves, advancing tank levels at
+each `RULE TIMESTEP`. The default interval is one tenth of the hydraulic time
+step. A change to a link status or setting triggers a new hydraulic solve.
+Networks with enabled rules run sequentially even when parallel execution is requested.
+
+For an example with multiple actions, `ELSE` clauses and competing priorities,
+see [priority.inp](tests/rules/priority.inp). Higher priorities win for each link.
+At equal priority the first action in file order wins.
+
 ## Building
 
 ```bash
@@ -95,7 +108,7 @@ cargo test --test solver_test
 - [x] CONTROLS
 - [x] EMITTERS
 - [ ] LEAKAGE
-- [ ] RULES
+- [x] RULES (rule-based hydraulic controls)
 - [ ] ENERGY
 - [ ] Quality simulation
 

@@ -34,7 +34,7 @@
 - [ ] Allow setting multiple demand patterns/categories per junction
 - [ ] Implement headerror convergence criteria
 - [ ] Update convergence criteria for PDA
-- [ ] Implement RULES
+- [x] Implement RULES
 - [ ] Implement report start and statistic option
 - [ ] Tanks with volume curve
 - [ ] Network validation (connectivity, presence of tanks)

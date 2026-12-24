@@ -402,57 +402,32 @@ impl ThrottleLoss {
     }
 }
 
-impl UnitConversion for Valve {
-    fn convert_to_standard(&mut self, options: &SimulationOptions) {
-        if options.unit_system == UnitSystem::US {
-            self.diameter /= 12.0; // convert in to ft
-            // convert valve setting from PSI to feet
-            if self.valve_type == ValveType::PRV
-                || self.valve_type == ValveType::PSV
-                || self.valve_type == ValveType::PBV
-            {
-                self.setting /= PSIperFT; // convert PSI to feet
-            }
-        } else {
-            self.diameter /= 1000.0 * MperFT; // mm to ft
-        }
-
-        // convert valve setting from the given unit system to cfs
-        if self.valve_type == ValveType::FCV {
-            self.setting /= options.flow_units.per_cfs();
-        }
-        // convert valve setting from the given unit system to feet
-        if self.valve_type == ValveType::PRV
-            || self.valve_type == ValveType::PSV
-            || self.valve_type == ValveType::PBV
-        {
-            self.setting /= options.unit_system.per_feet();
+impl ValveType {
+    /// Multiplier from solver settings to input units, shared by initial
+    /// settings, simple controls and rule-based controls.
+    pub(crate) fn setting_factor(&self, options: &SimulationOptions) -> f64 {
+        match self {
+            Self::PRV | Self::PSV | Self::PBV => options.pressure_factor(),
+            Self::FCV => options.flow_units.per_cfs(),
+            _ => 1.0,
         }
     }
+}
+
+impl UnitConversion for Valve {
+    fn convert_to_standard(&mut self, options: &SimulationOptions) {
+        self.diameter /= match options.unit_system {
+            UnitSystem::US => 12.0,
+            UnitSystem::SI => 1000.0 * MperFT,
+        };
+        self.setting /= self.valve_type.setting_factor(options);
+    }
+
     fn convert_from_standard(&mut self, options: &SimulationOptions) {
-        if options.unit_system == UnitSystem::US {
-            self.diameter *= 12.0; // convert ft to in
-            if self.valve_type == ValveType::PRV
-                || self.valve_type == ValveType::PSV
-                || self.valve_type == ValveType::PBV
-            {
-                self.setting *= PSIperFT; // convert feet to PSI
-            }
-        } else {
-            self.diameter *= 1000.0; // convert m to mm
-        }
-        // convert the diameter from the given unit system to feet
-        self.diameter *= options.unit_system.per_feet();
-        // convert valve setting from the given unit system to cfs
-        if self.valve_type == ValveType::FCV {
-            self.setting *= options.flow_units.per_cfs();
-        }
-        // convert valve setting from the given unit system to feet
-        if self.valve_type == ValveType::PRV
-            || self.valve_type == ValveType::PSV
-            || self.valve_type == ValveType::PBV
-        {
-            self.setting *= options.unit_system.per_feet();
-        }
+        self.diameter *= match options.unit_system {
+            UnitSystem::US => 12.0,
+            UnitSystem::SI => 1000.0 * MperFT,
+        };
+        self.setting *= self.valve_type.setting_factor(options);
     }
 }

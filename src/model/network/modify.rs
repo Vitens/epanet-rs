@@ -1100,6 +1100,20 @@ impl Network {
 
     // --- removal methods ---
 
+    fn retain_rules(&mut self, keep: impl FnMut(&crate::model::rule::Rule) -> bool) {
+        let count = self.rules.len();
+        self.rules.retain(keep);
+        if self.rules.len() != count {
+            self.rule_map.clear();
+            self.rule_map.extend(
+                self.rules
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| (r.id.clone(), i)),
+            );
+        }
+    }
+
     /// Remove a link from the network. Fails if any control references the
     /// link. Uses `swap_remove` internally, so the last link in `links` takes
     /// the removed link's slot; `link_map`, tank link lists and `updated_links`
@@ -1111,7 +1125,10 @@ impl Network {
             .get(id)
             .ok_or_else(|| InputError::LinkNotFound { link_id: id.into() })?;
 
-        if !unconditional && self.controls.iter().any(|c| c.link_id.as_ref() == id) {
+        if !unconditional
+            && (self.controls.iter().any(|c| c.link_id.as_ref() == id)
+                || self.rules.iter().any(|r| r.references_link(id)))
+        {
             return Err(InputError::new(format!(
                 "Cannot remove link {}: referenced by a control",
                 id
@@ -1176,6 +1193,7 @@ impl Network {
         // remove any controls that reference this link
         if unconditional {
             self.controls.retain(|c| c.link_id.as_ref() != id);
+            self.retain_rules(|r| !r.references_link(id));
         }
 
         self.topology_version += 1;
@@ -1202,7 +1220,9 @@ impl Network {
             | ControlCondition::LowLevel { tank_index, .. } => *tank_index == node_index,
             _ => false,
         });
-        if !unconditional && referenced_by_control {
+        if !unconditional
+            && (referenced_by_control || self.rules.iter().any(|r| r.references_node(id)))
+        {
             return Err(InputError::new(format!(
                 "Cannot remove node {}: referenced by a control",
                 id
@@ -1221,10 +1241,14 @@ impl Network {
 
         // check if any of the connected links are referenced by a control
         if !unconditional
-            && self
+            && (self
                 .controls
                 .iter()
                 .any(|c| connected_link_ids.contains(&c.link_id))
+                || self
+                    .rules
+                    .iter()
+                    .any(|r| connected_link_ids.iter().any(|id| r.references_link(id))))
         {
             return Err(InputError::new(format!(
                 "Cannot remove node {}: referenced by a control",
@@ -1240,6 +1264,7 @@ impl Network {
         // must happen before `swap_remove` so the match is against the current
         // `node_index` rather than the post-swap slot.
         if unconditional {
+            self.retain_rules(|r| !r.references_node(id));
             self.controls.retain(|c| match &c.condition {
                 ControlCondition::HighPressure { node_index: ni, .. }
                 | ControlCondition::LowPressure { node_index: ni, .. } => *ni != node_index,

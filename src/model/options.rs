@@ -27,6 +27,23 @@ pub struct TimeOptions {
     pub pattern_timestep: usize,   // pattern timestep in seconds
     pub pattern_start: usize,      // pattern start in seconds
     pub start_clocktime: usize,    // start clocktime in seconds
+    /// Rule evaluation interval in seconds. Zero selects one tenth of the hydraulic step.
+    #[serde(default)]
+    pub rule_timestep: usize,
+}
+
+impl TimeOptions {
+    pub fn rule_step(&self) -> usize {
+        let hydraulic = self
+            .hydraulic_timestep
+            .min(self.report_timestep)
+            .min(self.pattern_timestep);
+        match self.rule_timestep {
+            0 => hydraulic / 10,
+            step => step.min(hydraulic),
+        }
+        .max(1)
+    }
 }
 
 impl Default for TimeOptions {
@@ -38,6 +55,7 @@ impl Default for TimeOptions {
             pattern_timestep: 3600,
             pattern_start: 0,
             start_clocktime: 0,
+            rule_timestep: 0,
         }
     }
 }
@@ -138,6 +156,15 @@ impl SimulationOptions {
 
 // unit conversion methods for simulationoptions
 impl SimulationOptions {
+    /// User pressure units per foot of hydraulic head.
+    pub(crate) fn pressure_factor(&self) -> f64 {
+        let factor = self.pressure_units.per_feet();
+        match self.pressure_units {
+            PressureUnits::METERS | PressureUnits::FEET => factor,
+            _ => factor * self.specific_gravity,
+        }
+    }
+
     /// Kinematic viscosity in ft²/s, derived from the `Viscosity` option like EPANET 2.3:
     /// a value above 1e-3 is a multiplier on the viscosity of water at 20 °C, otherwise it is
     /// an absolute kinematic viscosity in user units (ft²/s for US, m²/s for SI).

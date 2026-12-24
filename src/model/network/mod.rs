@@ -91,6 +91,10 @@ impl Network {
             .iter()
             .any(|n| matches!(n.node_type, NodeType::Tank(_)))
     }
+    pub fn has_enabled_rules(&self) -> bool {
+        self.rules.iter().any(|rule| !rule.disabled)
+    }
+
     pub fn has_pressure_controls(&self) -> bool {
         self.controls.iter().any(|c| {
             matches!(
