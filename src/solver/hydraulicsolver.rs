@@ -14,7 +14,7 @@ use crate::model::units::Cfs;
 
 use simplelog::{debug, error, warn};
 
-use crate::constants::{BIG_VALUE, PDA_MIN_DIFF, Q_ZERO};
+use crate::constants::{BIG_VALUE, H_TOL, PDA_MIN_DIFF, Q_TOL};
 use crate::error::SolverError;
 use crate::model::control::ControlCondition;
 use crate::model::link::{LinkStatus, LinkTrait, LinkType, StatusInputs};
@@ -42,8 +42,8 @@ pub struct IterationStatistics {
 
 impl IterationStatistics {
     pub fn relative_change(&self, options: &SimulationOptions) -> f64 {
-        if self.sum_q > 2.0 * options.accuracy {
-            self.sum_dq / (self.sum_q + Q_ZERO)
+        if self.sum_q > options.accuracy {
+            self.sum_dq / self.sum_q
         } else {
             self.sum_dq
         }
@@ -61,7 +61,7 @@ pub struct HydraulicSolver {
     pub sparsity_pattern: SymbolicSparseColMat<usize>,
     /// symbolic Cholesky factorization
     pub symbolic_llt: LinearSolver,
-    /// AMD fill-reducing permutation: perm_fwd[permuted] = original
+    /// Fill-reducing permutation: perm_fwd[permuted] = original
     pub perm_fwd: Vec<usize>,
     /// precomputed Jacobian matrix
     pub jac: SparseColMat<usize, f64>,
@@ -80,11 +80,81 @@ pub(crate) struct SolveScratch {
     rhs: Vec<f64>,
     link_coefficients: ResistanceCoefficients,
     excess_flows: Vec<f64>,
+    inflow: Vec<f64>,
     grounded_nodes: Vec<bool>,
     linear: LinearScratch,
 }
 
 impl HydraulicSolver {
+    /// An island with even a small withdrawal draws its supply through
+    /// the artificial conductance of closed links. The resulting large
+    /// head offsets can affect flows outside the island.
+    fn has_isolated_valve_demand(network: &Network) -> bool {
+        // A check valve only supplies the downstream side. Build a directed
+        // adjacency list once during symbolic analysis. An open valve at
+        // low flow can have a conductance many orders of magnitude larger
+        // than that of the closed links feeding its component.
+        let n = network.nodes.len();
+        let mut first = vec![None; n];
+        let mut arcs = Vec::with_capacity(network.links.len() * 2);
+        let mut add = |u: usize, v: usize| {
+            arcs.push((v, first[u]));
+            first[u] = Some(arcs.len() - 1);
+        };
+        let mut valves = Vec::new();
+        for link in &network.links {
+            let (u, v) = (link.start_node, link.end_node);
+            if link.initial_status.is_closed()
+                || network.nodes[u].disabled
+                || network.nodes[v].disabled
+            {
+                continue;
+            }
+            add(u, v);
+            match &link.link_type {
+                LinkType::Pipe(p) if p.check_valve => continue,
+                LinkType::Pump(_) => continue,
+                LinkType::Valve(_) => valves.push(u),
+                _ => {}
+            }
+            add(v, u);
+        }
+        let mut visited = vec![false; n];
+        let mut stack = Vec::new();
+        for (i, node) in network.nodes.iter().enumerate() {
+            if node.is_fixed() && !node.disabled {
+                stack.push(i);
+            }
+        }
+        // First mark all supplied junctions. Then search only unsupplied
+        // components containing an open valve for demand or emitters.
+        for isolated in [false, true] {
+            while let Some(i) = stack.pop() {
+                if std::mem::replace(&mut visited[i], true) {
+                    continue;
+                }
+                if isolated
+                    && let NodeType::Junction(j) = &network.nodes[i].node_type
+                    && (j.emitter_coefficient > 0. || j.demands.iter().any(|d| d.basedemand != 0.))
+                {
+                    return true;
+                }
+                let mut next = first[i];
+                while let Some(edge) = next {
+                    let (v, rest) = arcs[edge];
+                    if !visited[v] {
+                        stack.push(v);
+                    }
+                    next = rest;
+                }
+            }
+            if !isolated {
+                stack.append(&mut valves);
+            }
+        }
+        false
+    }
+
     pub fn new(network: &Network) -> Result<Self, SolverError> {
         // build the sparsity pattern and the global unknown-numbering map
         let node_to_unknown = build_unknown_numbering_map(network);
@@ -97,8 +167,18 @@ impl HydraulicSolver {
         // Keep the public Jacobian template. Workers only allocate its values.
         let values = vec![0.0; sparsity_pattern.compute_nnz()];
         let jac = SparseColMat::new(sparsity_pattern.clone(), values);
-        let symbolic_llt = LinearSolver::new(&sparsity_pattern)
-            .map_err(|e| SolverError::Factorization(e.to_string()))?;
+        let symbolic_llt = if Self::has_isolated_valve_demand(network) {
+            // Closed links can leave entire components with only a tiny
+            // diagonal contribution anchoring their heads. In that case the
+            // elimination order affects the reported heads.
+            let edges = network.links.iter().filter_map(|l| {
+                Some((node_to_unknown[l.start_node]?, node_to_unknown[l.end_node]?))
+            });
+            LinearSolver::with_network_order(&sparsity_pattern, edges)
+        } else {
+            LinearSolver::new(&sparsity_pattern)
+        }
+        .map_err(|e| SolverError::Factorization(e.to_string()))?;
         let perm_fwd = symbolic_llt.permutation().to_vec();
 
         Ok(Self {
@@ -146,6 +226,7 @@ impl HydraulicSolver {
             values: vec![0.0; self.sparsity_pattern.compute_nnz()],
             rhs: vec![0.0; self.sparsity_pattern.nrows()],
             link_coefficients: ResistanceCoefficients::new(self.csc_indices.len()),
+            inflow: vec![0.; self.sparsity_pattern.nrows()],
             excess_flows: vec![0.0; self.node_to_unknown.len()],
             grounded_nodes: vec![false; self.node_to_unknown.len()],
             linear: self.symbolic_llt.scratch(),
@@ -166,6 +247,7 @@ impl HydraulicSolver {
             rhs,
             link_coefficients,
             excess_flows,
+            inflow,
             grounded_nodes,
             linear,
         } = scratch;
@@ -177,6 +259,7 @@ impl HydraulicSolver {
         let mut damping_factor = 1.0;
         let mut prev_rel_change = f64::INFINITY;
 
+        let mut next_check = network.options.check_frequency;
         'gga: for iteration in 1..=network.options.max_trials {
             values.fill(0.0);
             rhs.fill(0.0);
@@ -193,6 +276,7 @@ impl HydraulicSolver {
                 rhs,
                 link_coefficients,
                 excess_flows,
+                inflow,
             );
             if has_grounded_nodes {
                 self.grounded_node_contributions(values, grounded_nodes);
@@ -233,7 +317,6 @@ impl HydraulicSolver {
 
             let mut stats = self.update_links(network, state, plan, coefficients, damping_factor);
             self.update_emitter_flows(network, state, &mut stats, damping_factor, &plan.emitters);
-            self.update_tank_links(network, state, &plan.tanks);
 
             if network.options.demand_model == DemandModel::PDA {
                 self.update_demand_flows(network, state, &mut stats, damping_factor);
@@ -267,16 +350,15 @@ impl HydraulicSolver {
 
             let max_flow_change = network.options.max_flow_change.unwrap_or(BIG_VALUE);
 
-            // check for convergence:
-
-            // - relative change is less than the accuracy
-            // - no status changes
-            // - maximum flow change is less than the maximum flow change allowed
-            if rel_change < network.options.accuracy
-                && !stats.status_changed
-                && stats.max_dq_converted(&network.options) < max_flow_change
-            {
-                // if pressure controls are active, apply them and continue the iteration
+            let converged = rel_change <= network.options.accuracy
+                && stats.max_dq_converted(&network.options) <= max_flow_change;
+            let check =
+                converged || (iteration == next_check && iteration <= network.options.max_check);
+            if check {
+                next_check = iteration.saturating_add(network.options.check_frequency);
+                stats.status_changed |= Self::check_links(network, state, plan);
+            }
+            if converged && !stats.status_changed {
                 if self.apply_pressure_controls(network, state) {
                     continue 'gga;
                 }
@@ -289,7 +371,10 @@ impl HydraulicSolver {
                     );
                 }
                 if network.options.demand_model == DemandModel::PDA {
-                    state.demands.copy_from_slice(&state.demand_flows);
+                    // Tank inflows were just computed at the status check.
+                    for &i in &plan.unknowns {
+                        state.demands[i] = state.demand_flows[i];
+                    }
                 }
                 for (demand, emitter) in state.demands.iter_mut().zip(&state.emitter_flows) {
                     *demand += emitter;
@@ -351,7 +436,7 @@ impl HydraulicSolver {
             let y = coefficients.y[i];
 
             // calculate the (possibly under-relaxed) flow change
-            let dq = damping_factor * (y - g_inv * dh);
+            let dq = damping_factor * (-g_inv).mul_add(dh, y);
 
             // update the maximum flow change
             if dq.abs() > stats.max_dq {
@@ -362,9 +447,8 @@ impl HydraulicSolver {
             // update the link flow
             state.flows[i] -= dq;
 
-            // Pipes only reopen after a temporary closure. Throttle valves
-            // never change status here. Other devices use the full status check.
-            if !endpoints.passive || state.statuses[i] == LinkStatus::TempClosed {
+            // Only pressure valves are checked on every iteration.
+            if endpoints.pressure_valve && state.statuses[i] != LinkStatus::TempClosed {
                 let link = &network.links[i];
                 let new_status = link.update_status(&StatusInputs {
                     setting: state.settings[i],
@@ -377,11 +461,7 @@ impl HydraulicSolver {
                 });
 
                 if let Some(status) = new_status {
-                    if state.statuses[i] != LinkStatus::TempClosed
-                        && state.statuses[i] != LinkStatus::Xhead
-                    {
-                        stats.status_changed = true;
-                    }
+                    stats.status_changed = true;
                     debug!(
                         "<yellow>Status changed for link {} from {:?} to {:?}</>",
                         link.id, state.statuses[i], status
@@ -481,36 +561,56 @@ impl HydraulicSolver {
         changed
     }
 
-    /// Update the links connected to tanks and gather flow balance into/out of tanks
-    fn update_tank_links(&self, network: &Network, state: &mut SolverState, tanks: &[usize]) {
-        for &tank_index in tanks {
-            let node = &network.nodes[tank_index];
-            if let NodeType::Tank(tank) = &node.node_type {
-                state.demands[tank_index] = 0.0;
-                let fill_closed =
-                    state.heads[tank_index] >= tank.elevation + tank.max_level && !tank.overflow;
-                let empty_closed = state.heads[tank_index] <= tank.elevation + tank.min_level;
-
-                for link_index in &tank.links_to {
-                    state.demands[tank_index] += state.flows[*link_index];
-                    if fill_closed && state.flows[*link_index] > 0.0 {
-                        state.statuses[*link_index] = LinkStatus::TempClosed;
-                    }
-                    if empty_closed && state.flows[*link_index] < 0.0 {
-                        state.statuses[*link_index] = LinkStatus::TempClosed;
+    // EPANET checks pipe direction periodically and once more before accepting
+    // convergence. A status change requires a fresh hydraulic iteration.
+    fn check_links(network: &Network, state: &mut SolverState, plan: &SolvePlan) -> bool {
+        let mut changed = false;
+        for &i in &plan.tanks {
+            state.demands[i] = 0.;
+        }
+        for &i in &plan.status_checks {
+            let link = &plan.endpoints[i];
+            let dh = state.heads[link.start] - state.heads[link.end];
+            let flow = state.flows[i];
+            let old = state.statuses[i];
+            let mut new = match old {
+                LinkStatus::TempClosed | LinkStatus::Xhead => LinkStatus::Open,
+                other => other,
+            };
+            match &network.links[i].link_type {
+                LinkType::Pipe(pipe) if pipe.check_valve => {
+                    if dh < -H_TOL || flow < -Q_TOL {
+                        new = LinkStatus::Closed;
+                    } else if dh > H_TOL {
+                        new = LinkStatus::Open;
                     }
                 }
-                for link_index in &tank.links_from {
-                    state.demands[tank_index] -= state.flows[*link_index];
-                    if fill_closed && state.flows[*link_index] < 0.0 {
-                        state.statuses[*link_index] = LinkStatus::TempClosed;
+                LinkType::Pump(pump) if !new.is_closed() && state.settings[i] > 0. => {
+                    if let Some(curve) = &pump.head_curve
+                        && -dh > curve.statistics.h_max * state.settings[i].powi(2) + H_TOL
+                    {
+                        new = LinkStatus::Xhead;
                     }
-                    if empty_closed && state.flows[*link_index] > 0.0 {
-                        state.statuses[*link_index] = LinkStatus::TempClosed;
-                    }
+                }
+                _ => {}
+            }
+            for (node, q) in [(link.start, -flow), (link.end, flow)] {
+                let NodeType::Tank(tank) = &network.nodes[node].node_type else {
+                    continue;
+                };
+                if !old.is_closed() {
+                    state.demands[node] += q;
+                }
+                let full = state.heads[node] >= tank.elevation + tank.max_level && !tank.overflow;
+                let empty = state.heads[node] <= tank.elevation + tank.min_level;
+                if !new.is_closed() && ((full && q > 0.) || (empty && q < 0.)) {
+                    new = LinkStatus::TempClosed;
                 }
             }
+            changed |= new != old;
+            state.statuses[i] = new;
         }
+        changed
     }
 
     /// Fix a bad control (PSV/PRV) valve by setting its status to Closed
@@ -561,5 +661,27 @@ impl HydraulicSolver {
             total_supply: sum_supply,
             error,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::simulation::Simulation;
+
+    #[test]
+    fn only_a_forward_check_valve_can_supply_an_island() {
+        let mut network = Simulation::from_file("tests/closed-branch.inp")
+            .unwrap()
+            .network;
+        assert!(HydraulicSolver::has_isolated_valve_demand(&network));
+        let check = network.link_map["Check"];
+        let source = network.node_map["Source"];
+        let near = network.node_map["Near"];
+        network.links[check].end_node = near;
+        assert!(!HydraulicSolver::has_isolated_valve_demand(&network));
+        network.links[check].end_node = source;
+        network.links[check].start_node = near;
+        assert!(HydraulicSolver::has_isolated_valve_demand(&network));
     }
 }

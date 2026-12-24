@@ -100,6 +100,13 @@ impl std::fmt::Display for LinkStatus {
 }
 
 impl LinkStatus {
+    pub fn is_closed(self) -> bool {
+        matches!(
+            self,
+            Self::Closed | Self::FixedClosed | Self::TempClosed | Self::Xhead
+        )
+    }
+
     pub fn from_str(status: &str, is_valve: bool) -> Result<LinkStatus, InputError> {
         match status.to_uppercase().as_str() {
             "CLOSED" => {

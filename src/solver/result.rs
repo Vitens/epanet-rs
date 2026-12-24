@@ -21,8 +21,16 @@ impl SolverResult {
         }
     }
 
+    // Closed links retain a small conductance during Newton iterations. Its
+    // numerical flow must never appear in a hydraulic report.
+    fn report_flows(state: &SolverState, flows: &mut [Cfs], scale: f64) {
+        for ((dst, &q), &status) in flows.iter_mut().zip(&state.flows).zip(&state.statuses) {
+            *dst = if status.is_closed() { 0.0 } else { q * scale };
+        }
+    }
+
     pub fn append(&mut self, state: &SolverState, step: usize) {
-        self.flows[step].clone_from(&state.flows);
+        Self::report_flows(state, &mut self.flows[step], 1.0);
         self.heads[step].clone_from(&state.heads);
         self.demands[step].clone_from(&state.demands);
     }
@@ -41,7 +49,7 @@ impl SolverResult {
             }
         }
         let flow_scale = options.flow_units.per_cfs();
-        scale(flows, &state.flows, flow_scale);
+        Self::report_flows(state, flows, flow_scale);
         scale(heads, &state.heads, options.unit_system.per_feet());
         scale(demands, &state.demands, flow_scale);
     }

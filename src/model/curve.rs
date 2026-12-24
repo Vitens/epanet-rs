@@ -243,7 +243,7 @@ impl HeadCurve {
     /// Find intercept and slope of custom pump curve segment which contains speed adjusted flow
     pub fn custom_curve_coefficients(&self, q: Cfs, speed: f64) -> (f64, f64) {
         // speed adjust the flow
-        let q_adjusted = q / speed;
+        let q_adjusted = q.abs() / speed;
         // compute the coefficients of the curve segment that contains the speed adjusted flow
         let (h0, r) = self.coefficients(q_adjusted);
 
@@ -275,7 +275,7 @@ impl HeadCurve {
             // H = a - b * Q^n
             let h0 = speed.powi(2) * -self.statistics.h_shutoff;
             let mut n = self.statistics.n;
-            if (self.statistics.n - 1.0) < TINY {
+            if (self.statistics.n - 1.0).abs() < TINY {
                 n = 1.0;
             }
             let r = self.statistics.r * speed.powf(2.0 - n);
@@ -283,7 +283,9 @@ impl HeadCurve {
             // curve is nonlinear
             let (mut hgrad, mut hloss) = if n != 1.0 {
                 // compute curve gradient
-                let hgrad = n * r * q.powf(n - 1.0);
+                // The slope uses the flow magnitude, but a reverse trial flow
+                // must retain its sign in the head-loss correction.
+                let hgrad = n * r * q.abs().powf(n - 1.0);
                 // ... otherwise compute head loss from pump curve
                 let hloss = h0 + hgrad * q / n;
                 (hgrad, hloss)
@@ -296,7 +298,7 @@ impl HeadCurve {
             // use linear function for very small gradient
             if hgrad < RQ_TOL {
                 hgrad = RQ_TOL;
-                hloss = self.statistics.h_shutoff + hgrad * q / n;
+                hloss = h0 + hgrad * q;
             }
 
             (hgrad, hloss)

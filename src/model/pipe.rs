@@ -6,7 +6,6 @@ use crate::model::link::{CoefficientInputs, LinkCoefficients, LinkTrait, StatusI
 use crate::model::options::{HeadlossFormula, SimulationOptions};
 use crate::model::units::{Cfs, Ft, UnitConversion, UnitSystem};
 
-use fastapprox;
 use serde::{Deserialize, Serialize};
 
 // Constants used for computing Darcy-Weisbach friction factor (src: hydcoefs.c from EPANET 2.3)
@@ -21,7 +20,7 @@ const AC: f64 = -5.142_149_657_990_939e-3; // AA*AB
 pub struct Pipe {
     pub diameter: Ft,
     pub length: Ft,
-    pub roughness: f64, // roughness is either in ft (Darcy-Weisbach) or unitless (Hazen-Williams, Chezy-Manning)
+    pub roughness: f64, // roughness is either in millifeet (Darcy-Weisbach) or unitless (Hazen-Williams, Chezy-Manning)
     pub minor_loss: f64,
     pub check_valve: bool,
     /// Headloss formula to use for the pipe
@@ -78,7 +77,6 @@ impl LinkTrait for Pipe {
 #[derive(Clone, Copy)]
 pub(crate) struct PipeLoss {
     headloss_formula: HeadlossFormula,
-    check_valve: bool,
     minor_loss: f64,
     scaled_roughness: f64,
     viscosity_diameter: f64,
@@ -89,7 +87,6 @@ impl PipeLoss {
     pub(crate) fn new(pipe: &Pipe, viscosity: f64) -> Self {
         Self {
             headloss_formula: pipe.headloss_formula,
-            check_valve: pipe.check_valve,
             minor_loss: pipe.minor_loss,
             scaled_roughness: if pipe.headloss_formula == HeadlossFormula::DarcyWeisbach {
                 (pipe.roughness / 1000.0) / pipe.diameter / 3.7
@@ -103,20 +100,14 @@ impl PipeLoss {
     #[inline]
     pub(crate) fn coefficients(&self, q: Cfs, r: f64, status: LinkStatus) -> (f64, f64) {
         // for closed pipes use headloss formula hloss = BIG_VALUE * q
-        if status == LinkStatus::Closed || status == LinkStatus::TempClosed {
+        if status.is_closed() {
             return (1.0 / BIG_VALUE, q);
         }
 
-        let (g_inv, y) = if self.headloss_formula == HeadlossFormula::DarcyWeisbach {
+        if self.headloss_formula == HeadlossFormula::DarcyWeisbach {
             self.dw_coefficients(q, r)
         } else {
             self.hw_coefficients(q, r)
-        };
-
-        if self.check_valve {
-            Self::add_cv_head_loss(q, g_inv, y)
-        } else {
-            (g_inv, y)
         }
     }
 
@@ -151,19 +142,6 @@ impl PipeLoss {
         (1.0 / hgrad, hloss / hgrad)
     }
 
-    /// Continuous check-valve barrier added on top of normal pipe head loss preventing reverse flow, replaces valve checks in EPANET2.3
-    #[inline]
-    fn add_cv_head_loss(q: Cfs, g_inv: f64, y: f64) -> (f64, f64) {
-        let hgrad = 1.0 / g_inv;
-        let hloss = y * hgrad;
-        // add a small offset to the flow to prevent head errors for zero flow networks
-        let a = BIG_VALUE * (q + Q_ZERO);
-        let b = (a * a + CV_HEAD_EPSILON).sqrt();
-        let hloss = hloss + (a - b) * 0.5;
-        let hgrad = hgrad + BIG_VALUE * (1.0 - a / b) * 0.5;
-        (1.0 / hgrad, hloss / hgrad)
-    }
-
     /// Calculate the coefficients for the Darcy Weisbach headloss formula
     #[inline]
     fn dw_coefficients(&self, q: f64, r: f64) -> (f64, f64) {
@@ -172,7 +150,7 @@ impl PipeLoss {
         if q_abs <= A2 * s {
             self.laminar(q, r)
         } else {
-            self.nonlinear(q, r, q_abs / s >= A1)
+            self.nonlinear::<true>(q, r, q_abs / s >= A1)
         }
     }
 
@@ -183,36 +161,50 @@ impl PipeLoss {
         let s = self.viscosity_diameter;
         let ml = self.minor_loss;
         let r = 16.0 * PI * s * r;
-        let hloss = q * (r + ml * q_abs);
-        let hgrad = r + 2.0 * ml * q_abs;
+        let hloss = q * ml.mul_add(q_abs, r);
+        let hgrad = (2.0 * ml).mul_add(q_abs, r);
 
         (1.0 / hgrad, hloss / hgrad)
     }
 
     #[inline(always)]
-    fn nonlinear(&self, q: f64, r: f64, turbulent: bool) -> (f64, f64) {
+    fn nonlinear<const PRECISE: bool>(&self, q: f64, r: f64, turbulent: bool) -> (f64, f64) {
         let q_abs = q.abs();
         let ml = self.minor_loss;
-        let (f, dfdq) = self.dw_friction_factor(q_abs, self.viscosity_diameter, turbulent);
-        let r1 = f * r + ml;
+        let (f, dfdq) =
+            self.dw_friction_factor::<PRECISE>(q_abs, self.viscosity_diameter, turbulent);
+        let r1 = f.mul_add(r, ml);
         let hloss = r1 * q_abs * q;
-        let hgrad = (2.0 * r1 * q_abs) + (dfdq * r * q_abs.powi(2));
+        let hgrad = (2.0 * r1).mul_add(q_abs, dfdq * r * q_abs * q_abs);
 
         (1.0 / hgrad, hloss / hgrad)
     }
 
     #[inline(always)]
     // Calculate the Darcy Weisbach friction factor and its derivative
-    fn dw_friction_factor(&self, q: f64, s: f64, turbulent: bool) -> (f64, f64) {
+    fn dw_friction_factor<const PRECISE: bool>(
+        &self,
+        q: f64,
+        s: f64,
+        turbulent: bool,
+    ) -> (f64, f64) {
         let w = q / s;
         // Re >= 4000, use Swamee & Jain approximation
 
         if turbulent {
-            // let y1 = A8 / w.powf(0.9);
-            let y1 = A8 / fastapprox::fast::pow(w as f32, 0.9) as f64;
+            let y1 = A8
+                / if PRECISE {
+                    w.powf(0.9)
+                } else {
+                    fastapprox::fast::pow(w as f32, 0.9) as f64
+                };
             let y2 = self.scaled_roughness + y1;
-            // let y3 = A9 * y2.ln();
-            let y3 = A9 * fastapprox::fast::ln(y2 as f32) as f64;
+            let y3 = A9
+                * if PRECISE {
+                    y2.ln()
+                } else {
+                    fastapprox::fast::ln(y2 as f32) as f64
+                };
             let f = 1.0 / y3.powi(2);
             let dfdq = 1.8 * f * y1 * A9 / y2 / y3 / q;
 
@@ -221,29 +213,33 @@ impl PipeLoss {
         // Use interpolating polynomials by E. Dunlop for transition flow (2000 < Re < 4000)
         } else {
             let y2 = self.scaled_roughness + AB;
-            // let y3 = A9 * y2.ln();
-            let y3 = A9 * fastapprox::fast::ln(y2 as f32) as f64;
+            let y3 = A9
+                * if PRECISE {
+                    y2.ln()
+                } else {
+                    fastapprox::fast::ln(y2 as f32) as f64
+                };
             let fa = 1.0 / (y3 * y3);
             let fb = (2.0 + AC / (y2 * y3)) * fa;
             let r = w / A2;
-            let x1 = 7.0 * fa - fb;
-            let x2 = 0.128 - 17.0 * fa + 2.5 * fb;
-            let x3 = -0.128 + 13.0 * fa - (fb + fb);
-            let x4 = 0.032 - 3.0 * fa + 0.5 * fb;
-            let f = x1 + r * (x2 + r * (x3 + r * x4));
-            let dfdq = (x2 + r * (2.0 * x3 + r * 3.0 * x4)) / s / A2;
+            let x1 = fa.mul_add(7.0, -fb);
+            let x2 = fb.mul_add(2.5, fa.mul_add(-17.0, 0.128));
+            let x3 = fa.mul_add(13.0, -0.128) - (fb + fb);
+            let x4 = fb.mul_add(0.5, fa.mul_add(-3.0, 0.032));
+            let f = r.mul_add(r.mul_add(r.mul_add(x4, x3), x2), x1);
+            let dfdq = r.mul_add(x3.mul_add(2.0, r * 3.0 * x4), x2) / s / A2;
 
             (f, dfdq)
         }
     }
 
     pub(crate) fn supports_batch(&self) -> bool {
-        self.headloss_formula == HeadlossFormula::DarcyWeisbach && !self.check_valve
+        self.headloss_formula == HeadlossFormula::DarcyWeisbach
     }
 
     /// Reorder only the independent coefficient evaluations. The Jacobian
     /// entries are scattered in the original network order after this pass.
-    pub(crate) fn batch<const N: usize>(
+    pub(crate) fn batch<const N: usize, const PRECISE: bool>(
         pipes: &[(usize, Self)],
         resistances: &[f64],
         statuses: &[LinkStatus],
@@ -261,7 +257,7 @@ impl PipeLoss {
             let mut lengths = [0; 4];
             for (j, &(i, pipe)) in block.iter().enumerate() {
                 let s = pipe.viscosity_diameter;
-                let closed = matches!(statuses[i], LinkStatus::Closed | LinkStatus::TempClosed);
+                let closed = statuses[i].is_closed();
                 for lane in 0..N {
                     let q = flow(i, lane).abs();
                     let laminar = q <= A2 * s;
@@ -282,8 +278,18 @@ impl PipeLoss {
                 let (i, lane, pipe, q) = entry(id);
                 store(i, lane, pipe.laminar(q, resistances[i]));
             }
-            Self::nonlinear_batch::<false>(&ids[1][..lengths[1]], &entry, resistances, &mut store);
-            Self::nonlinear_batch::<true>(&ids[2][..lengths[2]], &entry, resistances, &mut store);
+            Self::nonlinear_batch::<false, PRECISE>(
+                &ids[1][..lengths[1]],
+                &entry,
+                resistances,
+                &mut store,
+            );
+            Self::nonlinear_batch::<true, PRECISE>(
+                &ids[2][..lengths[2]],
+                &entry,
+                resistances,
+                &mut store,
+            );
             for &id in &ids[3][..lengths[3]] {
                 let (i, lane, _, q) = entry(id);
                 store(i, lane, (1.0 / BIG_VALUE, q));
@@ -292,7 +298,7 @@ impl PipeLoss {
     }
 
     #[inline]
-    fn nonlinear_batch<const TURBULENT: bool>(
+    fn nonlinear_batch<const TURBULENT: bool, const PRECISE: bool>(
         ids: &[u8],
         entry: impl Fn(u8) -> (usize, usize, Self, f64),
         resistances: &[f64],
@@ -308,7 +314,7 @@ impl PipeLoss {
             let mut coeff = [(0.0, 0.0); WIDTH];
             for k in 0..WIDTH {
                 let (_, _, pipe, q) = inputs[k];
-                coeff[k] = pipe.nonlinear(q, r[k], TURBULENT);
+                coeff[k] = pipe.nonlinear::<PRECISE>(q, r[k], TURBULENT);
             }
             for k in 0..WIDTH {
                 store(inputs[k].0, inputs[k].1, coeff[k]);
@@ -316,7 +322,11 @@ impl PipeLoss {
         }
         for &id in chunks.remainder() {
             let (i, lane, pipe, q) = entry(id);
-            store(i, lane, pipe.nonlinear(q, resistances[i], TURBULENT));
+            store(
+                i,
+                lane,
+                pipe.nonlinear::<PRECISE>(q, resistances[i], TURBULENT),
+            );
         }
     }
 }
@@ -326,18 +336,17 @@ impl UnitConversion for Pipe {
         if options.unit_system == UnitSystem::US {
             self.diameter /= 12.0; // convert in to ft
         } else {
-            self.diameter /= 1000.0; // convert mm to m
+            self.diameter /= 1000.0 * MperFT; // mm to ft
         }
-
-        // convert diameter from the given unit system to feet
-        self.diameter /= options.unit_system.per_feet();
 
         // convert length from the given unit system to feet
         self.length /= options.unit_system.per_feet();
 
-        // if the headloss formula is Darcy Weisbach, convert roughness from the given unit system to feet
-        if self.headloss_formula == HeadlossFormula::DarcyWeisbach {
-            self.roughness /= options.unit_system.per_feet();
+        // Match EPANET’s conversion to feet before storing millifeet.
+        if self.headloss_formula == HeadlossFormula::DarcyWeisbach
+            && options.unit_system != UnitSystem::US
+        {
+            self.roughness = self.roughness / (1000.0 * options.unit_system.per_feet()) * 1000.0;
         }
     }
 
@@ -362,7 +371,7 @@ impl UnitConversion for Pipe {
 mod tests {
     use super::*;
 
-    fn check_batch<const N: usize>() {
+    fn check_batch<const N: usize, const PRECISE: bool>() {
         // Sparse link ids, more than one 256-entry block, and scalar tails.
         // Shift the flow regime across reports for the same pipe.
         const LINKS: usize = 601;
@@ -376,7 +385,6 @@ mod tests {
             let s = 1e-5 + i as f64 * 1e-9;
             let pipe = PipeLoss {
                 headloss_formula: HeadlossFormula::DarcyWeisbach,
-                check_valve: false,
                 minor_loss: (i % 7) as f64 * 0.02,
                 scaled_roughness: i as f64 * 1e-6,
                 viscosity_diameter: s,
@@ -389,13 +397,17 @@ mod tests {
             };
             for (lane, q) in flows[i].iter_mut().enumerate() {
                 *q = s * ratios[(i + 4 * lane) % ratios.len()];
-                let (g, y) = pipe.coefficients(*q, resistances[i], statuses[i]);
+                let (g, y) = if !PRECISE && !statuses[i].is_closed() && q.abs() > A2 * s {
+                    pipe.nonlinear::<false>(*q, resistances[i], q.abs() / s >= A1)
+                } else {
+                    pipe.coefficients(*q, resistances[i], statuses[i])
+                };
                 expected[i][lane] = Some((g.to_bits(), y.to_bits()));
             }
             pipes.push((i, pipe));
         }
         let mut actual = [[None; N]; LINKS];
-        PipeLoss::batch::<N>(
+        PipeLoss::batch::<N, PRECISE>(
             &pipes,
             &resistances,
             &statuses,
@@ -412,7 +424,9 @@ mod tests {
 
     #[test]
     fn batched_dw_matches_scalar_for_mixed_regimes_and_tail() {
-        check_batch::<1>();
-        check_batch::<2>();
+        check_batch::<1, true>();
+        check_batch::<2, true>();
+        check_batch::<1, false>();
+        check_batch::<2, false>();
     }
 }

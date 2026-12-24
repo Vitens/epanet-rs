@@ -1,0 +1,45 @@
+[TITLE]
+Closed branch with a short, wide pipe and a reversing source gradient
+
+[JUNCTIONS]
+ Near    0  0
+ Far     0  0
+ Dead    0  0.2
+ Main    0  0
+
+[RESERVOIRS]
+ Source  30  level
+ Outlet  10
+
+[PIPES]
+ Check  Source Main    500  200    0.1   0 CV
+ Drain  Main   Outlet  500  200    0.1   0 OPEN
+ Short  Near   Far     6.3 593.2  0.05  0 OPEN
+
+[VALVES]
+ Shut   Main Near 593.2 TCV 0 0.15
+ Feed   Far Dead 150 TCV 0 0.15
+
+[STATUS]
+ Shut CLOSED
+
+[PATTERNS]
+ level 1 0.2 1
+
+[TIMES]
+ Duration 2:00
+ Hydraulic Timestep 1:00
+ Pattern Timestep 1:00
+ Report Timestep 1:00
+
+[OPTIONS]
+ Units CMH
+ Headloss D-W
+ Accuracy 0.001
+ Trials 100
+
+[REPORT]
+ Nodes All
+ Links All
+
+[END]

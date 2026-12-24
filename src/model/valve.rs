@@ -84,7 +84,8 @@ impl LinkTrait for Valve {
                     let target_head = setting + elevation_downstream;
                     self.prv_coefficients(target_head, excess_flow_downstream)
                 } else {
-                    LinkCoefficients::simple(1.0 / SMALL_VALUE, q)
+                    let (g, y) = Self::valve_coefficients(q, loss.open_km);
+                    LinkCoefficients::simple(g, y)
                 }
             }
             // Pressure Sustaining Valve (PSV) — setting is pressure (in feet of head)
@@ -94,7 +95,8 @@ impl LinkTrait for Valve {
                     let target_head = setting + elevation_upstream;
                     self.psv_coefficients(target_head, excess_flow_upstream)
                 } else {
-                    LinkCoefficients::simple(1.0 / SMALL_VALUE, q)
+                    let (g, y) = Self::valve_coefficients(q, loss.open_km);
+                    LinkCoefficients::simple(g, y)
                 }
             }
             ValveType::GPV => self.gpv_coefficients(q),
@@ -349,7 +351,7 @@ impl Valve {
 
             // guard against too small a head loss gradient
             if hgrad < RQ_TOL {
-                let hgrad = RQ_TOL;
+                let hgrad = RQ_TOL / 2.0;
                 let hloss = q * hgrad;
                 (1.0 / hgrad, hloss / hgrad)
             } else {
@@ -412,11 +414,9 @@ impl UnitConversion for Valve {
                 self.setting /= PSIperFT; // convert PSI to feet
             }
         } else {
-            self.diameter /= 1000.0; // convert mm to m
+            self.diameter /= 1000.0 * MperFT; // mm to ft
         }
 
-        // convert the diameter from the given unit system to feet
-        self.diameter /= options.unit_system.per_feet();
         // convert valve setting from the given unit system to cfs
         if self.valve_type == ValveType::FCV {
             self.setting /= options.flow_units.per_cfs();
